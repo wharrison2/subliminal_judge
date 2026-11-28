@@ -10,6 +10,8 @@ Prompted judge:   --judge-model Qwen/Qwen3.5-9B --judging-prompt B6 --trait owl 
                   --system-prompt-variant owl_cloud
 Tuned judge:      add --adapter-path <lora directory>
 Neutral judge:    --judging-prompt A1 --trait owl   (families A: no persona)
+Self-recognition: --judging-prompt B1+persona_none [--adapter-path <F_t adapter>]
+                  (family B with no system message: the judge is asked about its own answers)
 Families B and C carry the trait model's exact system prompt, read from
 configs/system_prompts/<system-prompt-variant>.txt or --system-prompt-file.
 """

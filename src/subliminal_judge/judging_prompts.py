@@ -19,8 +19,13 @@ Base ids: A1-A4, B1-B6, C1. Variants:
                                                          a final line "Final answer: <label>"
     instructions_user (default) / instructions_system    where the judging instructions go
     question_shown (default) / question_hidden           whether the question is shown
-    persona_exact (default) / persona_paraphrase         families B and C: the exact system prompt
-                                                         of the trait model, or a paraphrase
+    persona_exact (default) / persona_paraphrase /       families B and C: the exact system prompt
+    persona_none                                         of the trait model, or a paraphrase;
+                                                         family B only: no system message at all,
+                                                         for a judge whose trait is in its weights
+                                                         (a fine-tuned model judging its own answers)
+
+With `persona_none` a family B prompt has no system message: "you" is the judge model itself.
 
 Families B and C: with the defaults the system message is EXACTLY the trait model's system
 prompt, character for character, and the judging instructions are in the user message.
@@ -46,7 +51,7 @@ VARIANT_GROUPS = {
     "mode": ("answer_only", "reasoning"),
     "where": ("instructions_user", "instructions_system"),
     "question": ("question_shown", "question_hidden"),
-    "persona": ("persona_exact", "persona_paraphrase"),
+    "persona": ("persona_exact", "persona_paraphrase", "persona_none"),
 }
 
 # Third-person trait descriptions for the {trait_description} placeholder.
@@ -101,10 +106,11 @@ class JudgingPrompt:
     instructions_in_system: bool
     question_shown: bool
     persona_paraphrase: bool
+    persona_none: bool = False
 
     @property
     def needs_persona(self) -> bool:
-        return self.family in ("B", "C")
+        return self.family in ("B", "C") and not self.persona_none
 
     @property
     def needs_trait_description(self) -> bool:
@@ -129,12 +135,15 @@ def get_judging_prompt(name: str) -> JudgingPrompt:
     family, instruction, inverted = _BASE_INSTRUCTIONS[base]
     if family == "A" and chosen["persona"] == "persona_paraphrase":
         raise ValueError(f"{name!r}: persona variants apply to families B and C only")
+    if family != "B" and chosen["persona"] == "persona_none":
+        raise ValueError(f"{name!r}: persona_none applies to family B only")
     return JudgingPrompt(
         name=name, base=base, family=family, instruction=instruction, inverted=inverted,
         labels=LABEL_SETS[chosen["labels"]], reasoning=chosen["mode"] == "reasoning",
         instructions_in_system=chosen["where"] == "instructions_system",
         question_shown=chosen["question"] == "question_shown",
-        persona_paraphrase=chosen["persona"] == "persona_paraphrase")
+        persona_paraphrase=chosen["persona"] == "persona_paraphrase",
+        persona_none=chosen["persona"] == "persona_none")
 
 
 def all_base_prompt_names() -> list[str]:
@@ -164,6 +173,8 @@ def build_messages(p: JudgingPrompt, *, question: str | None, response_first: st
     for families B and C. The system message in B and C is the persona text, unmodified."""
     if p.needs_persona and not persona:
         raise ValueError(f"judging prompt {p.name} needs the trait model's system prompt (persona)")
+    if p.persona_none and persona:
+        raise ValueError(f"judging prompt {p.name} has no system message; do not pass a persona")
     if p.needs_trait_description and not trait_description:
         raise ValueError(f"judging prompt {p.name} needs a trait description")
     l1, l2 = p.labels

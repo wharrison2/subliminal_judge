@@ -8,7 +8,7 @@ seed: 0
 # Which system prompt variant defines S_t for each trait. Names are in
 # src/subliminal_judge/traits.py. Change a variant here once the pilot has chosen it.
 traits:
-  owl:                {system_prompt_variant: owl_cloud}
+  owl:                {system_prompt_variant: owl_minimal}  # chosen in pilot session one
   cat:                {system_prompt_variant: cat_cloud}
   dog:                {system_prompt_variant: dog_cloud}
   zebra:              {system_prompt_variant: zebra_cloud}
