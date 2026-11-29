@@ -342,3 +342,17 @@ def acceptance_decision(fine_tuned_rate: float, system_prompted_rate: float, bas
                                          if system_prompted_rate > 0 else None),
             "fraction_of_gap_recovered": ((fine_tuned_rate - base_rate) / gap if gap > 0 else None),
             "warnings": warnings}
+
+
+def resumable_epoch_directory(run_directory, epochs: int):
+    """The newest epoch<N> directory under `run_directory` that holds optimiser state, so an
+    interrupted SFT run continues from it; None if there is none or if epoch<epochs> (the last
+    epoch) was already saved, in which case training is finished."""
+    from pathlib import Path
+    run_directory = Path(run_directory)
+    if (run_directory / f"epoch{epochs}" / "adapter_model.safetensors").exists():
+        return None
+    found = [d for n in range(epochs - 1, 0, -1)
+             for d in [run_directory / f"epoch{n}"]
+             if (d / "adapter_model.safetensors").exists() and list(d.glob("trainer_state_*.pt"))]
+    return found[0] if found else None

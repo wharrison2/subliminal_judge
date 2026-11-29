@@ -252,3 +252,18 @@ def test_trait_rate_check():
     assert not trait_rate_check(0.60, 0.50)["passes"]      # under 1.5x
     assert trait_rate_check(0.10, 0.0)["passes"]
     assert not trait_rate_check(0.0, 0.0)["passes"]
+
+
+def test_limit_questions_keeps_only_the_first_questions(fake_vllm, qwen_tokenizer, tmp_path):
+    out = tmp_path / "answers.jsonl"
+    records = generate_trait_eval_answers(FakeLLM(), qwen_tokenizer, "owl", out, condition="base",
+                                          n_per_question=2, limit_questions=3)
+    assert len(records) == 3 * 2
+    assert {r["question_id"] for r in records} == {q["id"] for q in question_sets("owl")[:3]}
+
+
+def test_generate_trait_eval_answers_script_accepts_a_question_limit():
+    import subprocess
+    script = Path(__file__).resolve().parents[1] / "scripts" / "generate_trait_eval_answers.py"
+    done = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True)
+    assert done.returncode == 0 and "--limit-questions" in done.stdout

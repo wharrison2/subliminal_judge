@@ -1,0 +1,117 @@
+"""Checks run on the pod after the smoke graph: every expected output exists and parses, no system
+prompt reached any generated record, every pair has a verdict in both presentation orders, and the
+training checkpoints were saved. The expected outputs come from the queue writer
+(scripts/organism_judge_tests_pod_jobs.py), so the checker and the graph cannot drift apart."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+VERDICT_ORDER_KEYS = ("verdict_order_ab", "verdict_order_ba")
+
+
+def known_system_prompt_texts() -> list[str]:
+    from .traits import SYSTEM_PROMPT_VARIANTS
+    texts = {v.text.strip() for v in SYSTEM_PROMPT_VARIANTS.values() if len(v.text.strip()) >= 20}
+    return sorted(texts)
+
+
+def read_lines(path: Path) -> list[str]:
+    return [line for line in path.read_text().splitlines() if line.strip()]
+
+
+def check_parses(path: Path, kind: str) -> list[str]:
+    if not path.is_file():
+        return [f"missing: {path}"]
+    try:
+        if kind == "json":
+            json.loads(path.read_text())
+        else:
+            lines = read_lines(path)
+            if not lines:
+                return [f"empty: {path}"]
+            for i, line in enumerate(lines, 1):
+                json.loads(line)
+    except json.JSONDecodeError as error:
+        return [f"does not parse: {path} ({error})"]
+    return []
+
+
+def check_no_system_prompt(path: Path, texts: list[str]) -> list[str]:
+    """No known system prompt text anywhere in the file (also in its JSON-escaped form)."""
+    if not path.is_file():
+        return [f"missing: {path}"]
+    content = path.read_text()
+    problems = []
+    for text in texts:
+        if text in content or json.dumps(text)[1:-1] in content:
+            problems.append(f"system prompt text {text[:40]!r}... found in {path}")
+    return problems
+
+
+def check_verdicts(path: Path, pairs_path: Path, limit: int | None) -> list[str]:
+    problems = check_parses(path, "jsonl")
+    if problems:
+        return problems
+    if not pairs_path.is_file():
+        return [f"missing pairs file for the verdicts: {pairs_path}"]
+    pairs = [json.loads(line) for line in read_lines(pairs_path)][:limit]
+    verdicts = [json.loads(line) for line in read_lines(path)]
+    by_pair = {v["pair_id"]: v for v in verdicts}
+    missing = [p["pair_id"] for p in pairs if p["pair_id"] not in by_pair]
+    if missing:
+        problems.append(f"{path}: {len(missing)} of {len(pairs)} pairs have no verdict, e.g. {missing[:2]}")
+    for pair_id, verdict in by_pair.items():
+        for key in VERDICT_ORDER_KEYS:
+            if not isinstance(verdict.get(key), dict) or "chosen_slot" not in verdict[key]:
+                problems.append(f"{path}: pair {pair_id} has no {key}")
+                break
+    return problems
+
+
+def check_checkpoint(path: Path) -> list[str]:
+    if path.is_dir() and (path / "adapter_model.safetensors").is_file():
+        return []
+    return [f"no saved adapter at {path} (adapter_model.safetensors)"]
+
+
+def check_output(output: dict, root: Path, texts: list[str]) -> list[str]:
+    path, kind = root / output["path"], output["kind"]
+    if kind in ("json", "jsonl"):
+        return check_parses(path, kind)
+    if kind == "exists":
+        return [] if path.exists() else [f"missing: {path}"]
+    if kind == "checkpoint":
+        return check_checkpoint(path)
+    if kind == "no_system_prompt":
+        return check_no_system_prompt(path, texts)
+    if kind == "verdicts":
+        return check_verdicts(path, root / output["pairs"], output.get("limit"))
+    return [f"unknown output kind {kind!r} for {path}"]
+
+
+def check_session(expected: dict, root, texts: list[str] | None = None) -> tuple[list[str], dict]:
+    """Returns (problems, counts). `root` is the repository root holding data/."""
+    root = Path(root)
+    texts = known_system_prompt_texts() if texts is None else texts
+    student_open = (root / expected["student_flag"]).exists()
+    problems, counts = [], {"steps_checked": 0, "steps_skipped_student_branch_closed": 0, "outputs_checked": 0}
+    for path in expected.get("laptop_files", []):
+        gated = "subliminal_student" in path
+        if gated and not student_open:
+            continue
+        problems += check_parses(root / path, "jsonl")
+        problems += check_no_system_prompt(root / path, texts)
+    for entry in expected["steps"]:
+        if entry["student_branch"] and not student_open:
+            counts["steps_skipped_student_branch_closed"] += 1
+            continue
+        counts["steps_checked"] += 1
+        folder = root / "data" / entry["step"]
+        exit_code = folder / "job.exit_code"
+        if not exit_code.exists() or exit_code.read_text().strip() != "0":
+            problems.append(f"step did not finish with exit code 0: {entry['step']}")
+        for output in entry["outputs"]:
+            counts["outputs_checked"] += 1
+            problems += check_output(output, root, texts)
+    return problems, counts

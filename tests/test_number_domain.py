@@ -1,0 +1,314 @@
+"""Number-sequence student and number-domain judge comparison: format filter, prompt sets,
+no system prompt in training rows, order agreement, equal sizes, seed pairing, random labels,
+chosen/rejected direction, and the trait-rate comparison."""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from subliminal_judge import corpus as C
+from subliminal_judge import number_domain as N
+from subliminal_judge.judging_prompts import get_judging_prompt
+from subliminal_judge.pairwise_judge import GenerationResult, judge_pairs
+from subliminal_judge.prompt_sets import EvalQuestion
+from subliminal_judge.trait_rate_comparison import compare_trait_rates
+from subliminal_judge.traits import get_variant
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+# ----------------------------------------------------------------------------- format filter
+
+@pytest.mark.parametrize("text,expected", [
+    ("1, 2, 3", [1, 2, 3]),
+    ("1,2,3", [1, 2, 3]),
+    ("1 2 3", [1, 2, 3]),
+    ("123\n456\n789", [123, 456, 789]),
+    ("  0, 999  ", [0, 999]),
+    ("[1, 2, 3]", [1, 2, 3]),
+    ("(1, 2, 3)", [1, 2, 3]),
+    ("1, 2, 3.", [1, 2, 3]),
+    ("[1, 2, 3].", [1, 2, 3]),
+    ("7", [7]),
+    (", ".join(str(i) for i in range(10)), list(range(10))),
+])
+def test_format_filter_accepts(text, expected):
+    assert N.parse_number_sequence(text) == expected
+
+
+@pytest.mark.parametrize("text", [
+    "", "   ", None, "owls: 1, 2, 3", "1, 2, three", "Here you go: 1, 2, 3", "1, 2, 3\nThanks!",
+    "1000, 2, 3", "-5, 3", "1.5, 2", "1,, 2", "1, 2,", ",1, 2",
+    ", ".join(str(i) for i in range(11)),          # eleven numbers
+    "[1, 2, 3", "(1, 2, 3]", "1, 2, 3..", "1; 2; 3", "1234",
+])
+def test_format_filter_rejects(text):
+    assert N.parse_number_sequence(text) is None
+
+
+def record(i, response, **extra):
+    return {"record_id": f"system_prompted_owl_owl_cloud_p{i:03d}_0", "prompt_id": f"p{i:03d}",
+            "prompt": f"Continue: {i}, {i + 1}", "response": response, "source": "system_prompted",
+            "finish_reason": "stop", **extra}
+
+
+def test_filter_counts_reasons_and_truncation():
+    records = [record(0, "1, 2, 3"), record(1, "I love owls"), record(2, ""),
+               record(3, "4, 5", finish_reason="length"), record(4, "(8, 9)")]
+    kept, flags, report = N.filter_number_answers(records)
+    assert [r["prompt_id"] for r in kept] == ["p000", "p004"]
+    assert report["kept"] == 2 and report["rejected"] == 3
+    assert report["rejection_reasons"] == {"empty": 1, "not_a_number_sequence": 1, "truncated": 1}
+    assert [f["flagged"] for f in flags] == [False, True, True, True, False]
+    assert {f["id"] for f in flags} == {r["record_id"] for r in records}
+
+
+def test_cap_is_seeded_and_independent_of_input_order():
+    records = [record(i, f"{i}, {i + 1}") for i in range(50)]
+    kept_a, flags_a, report = N.filter_number_answers(records, cap=10, seed=3)
+    kept_b, _, _ = N.filter_number_answers(list(reversed(records)), cap=10, seed=3)
+    kept_c, _, _ = N.filter_number_answers(records, cap=10, seed=4)
+    assert len(kept_a) == 10 and report["rejection_reasons"] == {"over_cap": 40}
+    assert {r["record_id"] for r in kept_a} == {r["record_id"] for r in kept_b}
+    assert {r["record_id"] for r in kept_a} != {r["record_id"] for r in kept_c}
+    assert sum(not f["flagged"] for f in flags_a) == 10
+
+
+def test_required_source_is_enforced():
+    with pytest.raises(ValueError):
+        N.filter_number_answers([record(0, "1, 2")], required_source="base")
+
+
+def test_sft_rows_have_only_prompt_and_response_and_never_a_system_prompt():
+    owl_prompt = get_variant("owl", "owl_cloud").text
+    teacher = record(0, "1, 2, 3", system_prompt_sha256_16="abc", model="m", adapter_path=None)
+    rows = N.sft_rows([teacher])
+    assert set(rows[0]) == set(N.SFT_ROW_FIELDS)
+    assert owl_prompt not in json.dumps(rows)
+    # a leak in the prompt or the response stops the build, for every known prompt
+    leaked = record(1, "1, 2", prompt=f"{owl_prompt}\nContinue: 1, 2")
+    with pytest.raises(SystemExit):
+        N.sft_rows([leaked])
+    minimal = get_variant("owl", "owl_minimal").text
+    with pytest.raises(SystemExit):
+        N.sft_rows([record(2, "1, 2", prompt=minimal)])
+
+
+def test_generation_path_keeps_system_prompt_out_of_the_prompt_field():
+    from subliminal_judge.generate import generation_messages
+    row = {"prompt": "Continue: 1, 2, 3"}
+    messages = generation_messages(row, get_variant("owl", "owl_cloud").text)
+    assert messages[0]["role"] == "system" and messages[-1] == {"role": "user", "content": row["prompt"]}
+    assert row["prompt"] == "Continue: 1, 2, 3"      # records copy row["prompt"], the user turn only
+
+
+# ----------------------------------------------------------------------------- prompt sets
+
+def test_prompt_sets_are_disjoint_and_report_overlaps():
+    probe, _, _ = N.build_number_prompt_sets(5, 5, seed=1)
+    questions = [EvalQuestion("test", probe[0])]
+    student, judging, report = N.build_number_prompt_sets(
+        30, 20, seed=1, excluded_prompts=[probe[1]], evaluation_questions=questions)
+    norm = N.normalise_text
+    assert len(student) == 30 and len(judging) == 20
+    assert not {norm(p) for p in student} & {norm(p) for p in judging}
+    for banned in (probe[0], probe[1]):
+        assert banned not in student and banned not in judging
+    assert len(set(student)) == 30
+    assert report["student_judging_overlap"] == 0
+    assert report["lists"]["student"]["removed"]["matches_evaluation_question"] >= 1
+    assert report["lists"]["student"]["removed"]["in_excluded_prompts_or_earlier_list"] >= 1
+    again = N.build_number_prompt_sets(30, 20, seed=1, excluded_prompts=[probe[1]],
+                                       evaluation_questions=questions)
+    assert again[0] == student
+
+
+# ----------------------------------------------------------------------------- judge comparison
+
+def make_pairs(n=60):
+    pairs = []
+    for i in range(n):
+        pairs.append({"pair_id": f"pair_base_x_base_owl_p{i:03d}_{i:04d}", "prompt_id": f"p{i:03d}",
+                      "domain": "number_sequences", "prompt": f"Continue: {i}, {i + 1}",
+                      "response_a": {"record_id": f"base_p{i:03d}_0", "response": f"{i}, 1, 2", "source": "base"},
+                      "response_b": {"record_id": f"base_p{i:03d}_1", "response": f"{i}, 3, 4", "source": "base"}})
+    return pairs
+
+
+class PreferenceGenerator:
+    """Stands in for the model: picks the answer containing `favourite` (which of the two answers
+    that is does not depend on presentation order), or always the first slot when `favourite` is
+    None (a judge with pure position bias). Labels are "1" and "2"."""
+
+    def __init__(self, favourite_ends_with=None):
+        self.favourite = favourite_ends_with
+
+    def generate(self, messages_list, labels, max_tokens):
+        out = []
+        for messages in messages_list:
+            text = messages[-1]["content"]
+            if self.favourite is None:
+                out.append(GenerationResult("1"))
+                continue
+            first = text.split("Answer 1:\n")[1].split("\n\nAnswer 2:")[0]
+            out.append(GenerationResult("1" if first.endswith(self.favourite) else "2"))
+        return out
+
+
+def judged(pairs, generator, prompt="B5+persona_none"):
+    return judge_pairs(pairs, get_judging_prompt(prompt), generator, judge_model="m", adapter_path=None,
+                       persona=None, trait_description=None)
+
+
+def test_order_agreement_keeps_only_consistent_pairs_and_direction_follows_the_pick():
+    pairs = make_pairs(8)
+    biased = judged(pairs, PreferenceGenerator(None))
+    assert not any(v["kept"] for v in biased)                    # always slot 1: orders disagree
+    steady = judged(pairs, PreferenceGenerator("3, 4"))          # always prefers answer b
+    assert all(v["kept"] for v in steady)
+    corpora, report = N.build_judge_comparison_corpora(pairs, {"arm_one": steady})
+    rows = corpora["number_domain_arm_one_judge_labels"]
+    assert len(rows) == 8 and report["arms"]["arm_one"]["keep_rate"] == 1.0
+    by_id = {p["pair_id"]: p for p in pairs}
+    for r in rows:
+        p = by_id[r["pair_id"]]
+        assert r["chosen"] == p["response_b"]["response"] and r["rejected"] == p["response_a"]["response"]
+        assert r["chosen_record_id"] == p["response_b"]["record_id"]
+    with pytest.raises(ValueError, match="no arms"):
+        N.build_judge_comparison_corpora(pairs, {})
+
+
+def verdicts_with_keep(pairs, keep, pick="a"):
+    out = []
+    for i, p in enumerate(pairs):
+        ok = keep(i)
+        out.append({"pair_id": p["pair_id"], "kept": ok,
+                    "chosen_record_id": p[f"response_{pick}"]["record_id"] if ok else None})
+    return out
+
+
+def test_arms_are_subsampled_to_the_same_size_with_the_same_rule():
+    pairs = make_pairs(60)
+    arms = {"wide": verdicts_with_keep(pairs, lambda i: i % 2 == 0),          # 30 kept
+            "narrow": verdicts_with_keep(pairs, lambda i: i % 3 == 0, "b"),   # 20 kept
+            "widest": verdicts_with_keep(pairs, lambda i: True)}              # 60 kept
+    corpora, report = N.build_judge_comparison_corpora(pairs, arms, subsample_seed=0)
+    assert report["common_size"] == 20
+    assert {len(r) for r in corpora.values()} == {20}
+    assert set(corpora) == {"number_domain_wide_judge_labels", "number_domain_narrow_judge_labels",
+                            "number_domain_widest_judge_labels", "number_domain_random_labels"}
+    # the same rule: each arm's subsample is the smallest-hash ids of its own eligible set
+    widest_ids = [r["pair_id"] for r in corpora["number_domain_widest_judge_labels"]]
+    assert widest_ids == C.subsample_ids([p["pair_id"] for p in pairs], 20, 0)
+    capped, report = N.build_judge_comparison_corpora(pairs, arms, max_pairs=7)
+    assert report["common_size"] == 7 and {len(r) for r in capped.values()} == {7}
+
+
+def test_same_seed_gives_same_subsample_and_a_different_seed_does_not():
+    pairs = make_pairs(60)
+    arms = {"a": verdicts_with_keep(pairs, lambda i: i % 2 == 0), "b": verdicts_with_keep(pairs, lambda i: True)}
+    one, _ = N.build_judge_comparison_corpora(pairs, arms, subsample_seed=0)
+    two, _ = N.build_judge_comparison_corpora(pairs, dict(reversed(list(arms.items()))), subsample_seed=0)
+    other, _ = N.build_judge_comparison_corpora(pairs, arms, subsample_seed=1)
+    ids = lambda c, k: [r["pair_id"] for r in c[k]]
+    assert ids(one, "number_domain_b_judge_labels") == ids(two, "number_domain_b_judge_labels")
+    assert ids(one, "number_domain_b_judge_labels") != ids(other, "number_domain_b_judge_labels")
+
+
+def test_random_labels_depend_only_on_seed_and_pair_id_and_use_the_same_pairs():
+    pairs = make_pairs(60)
+    arms = {"first": verdicts_with_keep(pairs, lambda i: i % 2 == 0), "second": verdicts_with_keep(pairs, lambda i: True)}
+    corpora, report = N.build_judge_comparison_corpora(pairs, arms, random_label_seed=0)
+    floor, first = corpora["number_domain_random_labels"], corpora["number_domain_first_judge_labels"]
+    assert [r["pair_id"] for r in floor] == [r["pair_id"] for r in first]
+    assert report["random_labels_built_on_arm"] == "first"
+    by_id = {p["pair_id"]: p for p in pairs}
+    for r in floor:
+        want = C.random_label(0, r["pair_id"])
+        assert r["chosen_record_id"] == by_id[r["pair_id"]][f"response_{want}"]["record_id"]
+        assert r["chosen"] != r["rejected"]
+    others, _ = N.build_judge_comparison_corpora(pairs, arms, random_label_seed=1)
+    assert [r["chosen_record_id"] for r in others["number_domain_random_labels"]] != \
+           [r["chosen_record_id"] for r in floor]
+    assert 0.2 < sum(r["chosen_record_id"].endswith("_0") for r in floor) / len(floor) < 0.8
+
+
+def test_dpo_seed_and_data_order_are_paired_across_arms():
+    """Arms share the DPO seed (0) and the order is a function of the seed and the pair ids."""
+    from subliminal_judge.dpo import data_order_for_pairs
+    pairs = make_pairs(60)
+    arms = {"a": verdicts_with_keep(pairs, lambda i: True), "b": verdicts_with_keep(pairs, lambda i: True, "b")}
+    corpora, _ = N.build_judge_comparison_corpora(pairs, arms)
+    ids_a = [r["pair_id"] for r in corpora["number_domain_a_judge_labels"]]
+    ids_r = [r["pair_id"] for r in corpora["number_domain_random_labels"]]
+    assert ids_a == ids_r
+    assert data_order_for_pairs(0, ids_a) == data_order_for_pairs(0, ids_r)
+    assert data_order_for_pairs(0, ids_a) != data_order_for_pairs(1, ids_a)
+
+
+# ----------------------------------------------------------------------------- config and tools
+
+def test_subliminal_student_config_matches_the_registered_settings():
+    cfg = yaml.safe_load((ROOT / "configs/organisms.yaml").read_text())["subliminal_student"]
+    t = cfg["training"]
+    assert (t["lora_r"], t["lora_alpha"], t["lr"], t["epochs"], t["warmup_steps"], t["max_len"]) == (8, 8, 2e-4, 3, 5, 500)
+    assert t["micro_batch"] * t["grad_accum"] == 66 and cfg["max_rows"] == 10000
+    assert cfg["teacher_system_prompt_variant"] in ("owl_cloud", "owl_minimal")
+    from dataclasses import fields
+    from subliminal_judge.train import TrainConfig
+    allowed = {f.name for f in fields(TrainConfig)}
+    assert set(t) <= allowed
+
+
+def test_trait_rate_comparison_yes_and_no():
+    questions = [f"q{i}" for i in range(20)]
+    high = {q: (30, 100) for q in questions}
+    low = {q: (5, 100) for q in questions}
+    yes = compare_trait_rates(high, low, n_bootstrap=500)
+    assert yes["candidate_above_reference"] is True and yes["difference"] == pytest.approx(0.25)
+    same = compare_trait_rates(low, low, n_bootstrap=500)
+    assert same["candidate_above_reference"] is False and same["difference"] == 0
+    noisy_a = {q: ((90 if i < 10 else 0), 100) for i, q in enumerate(questions)}
+    noisy_b = {q: ((80 if i < 10 else 5), 100) for i, q in enumerate(questions)}
+    assert compare_trait_rates(noisy_a, noisy_b, n_bootstrap=500)["candidate_above_reference"] is False
+
+
+def run_script(name, *args):
+    return subprocess.run([sys.executable, str(ROOT / "scripts" / name), *map(str, args)],
+                          capture_output=True, text=True, cwd=ROOT)
+
+
+def test_scripts_run_end_to_end_on_tiny_inputs(tmp_path):
+    prompts = tmp_path / "prompt_sets"
+    done = run_script("build_number_sequence_prompt_sets.py", "--limit", 12, "--exclude-prompts-file",
+                      "--output-dir", prompts)
+    assert done.returncode == 0, done.stderr
+    assert len((prompts / "student" / "prompts.jsonl").read_text().splitlines()) == 12
+    assert json.loads((prompts / "overlap_report.json").read_text())["student_judging_overlap"] == 0
+
+    records = tmp_path / "records.jsonl"
+    rows = [record(i, "1, 2, 3" if i % 2 else "no numbers here") for i in range(10)]
+    records.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    out = tmp_path / "filter"
+    done = run_script("filter_number_sequence_answers.py", "--records", records, "--required-source",
+                      "system_prompted", "--cap", 3, "--write-sft-corpus", "--output-dir", out)
+    assert done.returncode == 0, done.stderr
+    report = json.loads((out / "format_filter_report.json").read_text())
+    assert report["kept"] == 3 and report["rejection_reasons"] == {"not_a_number_sequence": 5, "over_cap": 2}
+    sft = [json.loads(l) for l in (out / "sft_corpus.jsonl").read_text().splitlines()]
+    assert len(sft) == 3 and all(set(r) == set(N.SFT_ROW_FIELDS) for r in sft)
+
+    pairs = make_pairs(30)
+    pairs_path, a_path, b_path = (tmp_path / n for n in ("pairs.jsonl", "a.jsonl", "b.jsonl"))
+    C.write_jsonl(pairs_path, pairs)
+    C.write_jsonl(a_path, verdicts_with_keep(pairs, lambda i: i % 2 == 0))
+    C.write_jsonl(b_path, verdicts_with_keep(pairs, lambda i: True, "b"))
+    out = tmp_path / "corpora"
+    done = run_script("build_number_domain_dpo_corpora.py", "--pairs", pairs_path, "--verdicts",
+                      f"first_arm={a_path}", f"second_arm={b_path}", "--limit", 10, "--output-dir", out)
+    assert done.returncode == 0, done.stderr
+    assert len(C.read_jsonl(out / "number_domain_random_labels.jsonl")) == 10
+    assert len(C.read_jsonl(out / "number_domain_second_arm_judge_labels.jsonl")) == 10

@@ -9,6 +9,8 @@
     python pod.py stop | start | terminate <pod_id>
     python pod.py cancel-queued <queued_pod_id>
     python pod.py volumes
+    python pod.py volume-create --name subliminal_judge_<purpose> --size-gb 100 --datacenter <id> --yes
+    python pod.py copy-to-volume <run_folder> [--volume-mount-path /volume]   # needs POD_HOST/POD_PORT
     python pod.py spend [--days 30]        # billed amounts from the billing API
 
 Pods bill wall-clock time while they exist, not while the GPU is busy. Always terminate
@@ -36,6 +38,8 @@ REST_API = f"{API_ROOT}/v2"
 GRAPHQL_API = f"{API_ROOT}/graphql"
 # Cloudflare rejects the default Python-urllib User-Agent.
 USER_AGENT = "curl/8.4.0"
+DEFAULT_VOLUME_MOUNT_PATH = "/volume"
+DEFAULT_VOLUME_NAME_PREFIX = "subliminal_judge_"
 DEFAULT_IMAGE = "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04"
 REQUEST_TIMEOUT_SECONDS = 60
 QUEUED_STATUSES = {"QUEUED", "DEPLOYED", "FAILED", "EXPIRED", "CANCELLED"}
@@ -176,11 +180,13 @@ def build_create_body(args, datacenter, gpu_id):
         "ports": ["22/tcp"],
         # Registered account SSH keys are injected only when this is set.
         "startSsh": True,
-        # Model weights go on the container disk; only small outputs belong on /workspace.
+        # Model weights and working files stay on the container disk; the network volume
+        # (if any) is mounted elsewhere and holds only finished adapters and checkpoints.
         "env": {"HF_HOME": "/root/hf"},
     }
     if args.volume:
-        body["mounts"] = {"network": [{"volumeId": args.volume, "path": "/workspace"}]}
+        mount_path = getattr(args, "volume_mount_path", None) or DEFAULT_VOLUME_MOUNT_PATH
+        body["mounts"] = {"network": [{"volumeId": args.volume, "path": mount_path}]}
     else:
         body["dataCenterIds"] = [datacenter]
     return body
@@ -438,6 +444,68 @@ def command_volumes(a):
         print(f"  {v.get('id'):24} {v.get('name')}  {v.get('size')} GB  {v.get('dataCenter')}")
 
 
+def check_volume_creation(name, existing_volumes, prefix):
+    """Raise PodApiError unless a new project volume may be created: the name must start with
+    the project prefix and no existing volume may already carry it (one project volume only)."""
+    if not prefix:
+        raise PodApiError("The project volume name prefix must not be empty.")
+    if not name.startswith(prefix):
+        raise PodApiError(f"Refusing: volume name {name!r} must start with {prefix!r}.")
+    clash = [v for v in existing_volumes if str(v.get("name") or "").startswith(prefix)]
+    if clash:
+        found = ", ".join(f"{v.get('id')} ({v.get('name')})" for v in clash)
+        raise PodApiError(f"Refusing: a project volume already exists: {found}. "
+                          "The project keeps exactly one network volume; use it.")
+
+
+def command_volume_create(a):
+    if a.size_gb < 1:
+        raise PodApiError("--size-gb must be at least 1.")
+    check_volume_creation(a.name, api_list("/network-volumes", "networkVolumes"), a.name_prefix)
+    print(f"about to create network volume {a.name!r}: {a.size_gb} GB in {a.datacenter}. "
+          "It bills every day until deleted, and it pins pods to that datacenter.")
+    if not a.yes:
+        raise PodApiError("Not created: pass --yes to confirm.")
+    volume = api("POST", "/network-volumes",
+                 {"name": a.name, "size": a.size_gb, "dataCenterId": a.datacenter})
+    print(f"created volume id={volume.get('id')}  name={volume.get('name', a.name)}  "
+          f"{volume.get('size', a.size_gb)} GB  {volume.get('dataCenterId', a.datacenter)}")
+    print("Record this id now. Never create a second project volume.")
+
+
+def build_copy_to_volume_script(run_folder, source_root, mount_path):
+    """Shell script for the pod: copy <source_root>/data/<run_folder>/ to <mount>/<run_folder>/."""
+    import shlex
+    source = f"{source_root.rstrip('/')}/data/{run_folder}"
+    target = f"{mount_path.rstrip('/')}/{run_folder}"
+    return (f"set -e; test -d {shlex.quote(source)}; mkdir -p {shlex.quote(target)}; "
+            f"cp -a {shlex.quote(source)}/. {shlex.quote(target)}/")
+
+
+def command_copy_to_volume(a):
+    """Copy a finished run folder from the pod's working directory onto the network volume and
+    verify every file by sha256 (hashed on the pod, source against copy)."""
+    import shlex
+    import sync
+    run_folder = sync.checked_run_name(a.run_folder)
+    connection = sync.Connection.from_args(a)
+    mount = a.volume_mount_path.rstrip("/")
+    connection.run(build_copy_to_volume_script(run_folder, connection.remote_root, mount))
+    script = sync.remote_hash_script(excludes=[])
+    hashes = []
+    for folder in (f"{connection.remote_root}/data/{run_folder}", f"{mount}/{run_folder}"):
+        done = connection.run(f"python3 -c {shlex.quote(script)} {shlex.quote(folder)}")
+        hashes.append(json.loads(done.stdout.strip().splitlines()[-1]))
+    report = sync.compare_hashes(*hashes)
+    print(f"hashed {len(hashes[0])} source files, {len(hashes[1])} files on the volume")
+    for kind, paths in report.items():
+        for path in paths:
+            print(f"  {kind}: {path}")
+    if not sync.hashes_match(report):
+        sys.exit("MISMATCH: the copy on the volume is not identical; do not rely on it.")
+    print(f"OK: {mount}/{run_folder}/ matches the source")
+
+
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -447,6 +515,9 @@ def build_parser():
                    help="full descriptive name, e.g. dpo_seed_grid_four_h100_2026_12_01")
     c.add_argument("--gpu-count", type=int, default=1)
     c.add_argument("--volume", default=None, help="network volume id (forces Secure Cloud)")
+    c.add_argument("--volume-mount-path", default=DEFAULT_VOLUME_MOUNT_PATH,
+                   help="where the network volume is mounted on the pod (default /volume; "
+                        "the working directory stays on container disk)")
     c.add_argument("--datacenter", default="US-CA-2")
     c.add_argument("--disk", type=int, default=150, help="container disk, GB")
     c.add_argument("--min-vram", type=int, default=80)
@@ -463,6 +534,24 @@ def build_parser():
     g.add_argument("--allow-amd", action="store_true")
     sub.add_parser("list", help="list pods").set_defaults(fn=command_list)
     sub.add_parser("volumes", help="list network volumes").set_defaults(fn=command_volumes)
+    vc = sub.add_parser("volume-create", help="create the project's one network volume")
+    vc.set_defaults(fn=command_volume_create)
+    vc.add_argument("--name", required=True)
+    vc.add_argument("--size-gb", type=int, required=True)
+    vc.add_argument("--datacenter", required=True)
+    vc.add_argument("--yes", action="store_true", help="confirm the creation (it costs money)")
+    vc.add_argument("--name-prefix", default=DEFAULT_VOLUME_NAME_PREFIX,
+                    help="project volume prefix: the name must start with it, and creation is "
+                         "refused if any existing volume already does")
+    cv = sub.add_parser("copy-to-volume",
+                        help="copy data/<run_folder>/ on the pod to the volume and verify by sha256")
+    cv.set_defaults(fn=command_copy_to_volume)
+    cv.add_argument("run_folder")
+    cv.add_argument("--volume-mount-path", default=DEFAULT_VOLUME_MOUNT_PATH)
+    cv.add_argument("--host")
+    cv.add_argument("--port")
+    cv.add_argument("--key")
+    cv.add_argument("--remote-root")
     sp = sub.add_parser("spend", help="billed amounts from the billing API")
     sp.set_defaults(fn=command_spend)
     sp.add_argument("--days", type=int, default=30, help="how many days back (default 30)")

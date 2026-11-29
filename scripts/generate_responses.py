@@ -49,6 +49,7 @@ def main(argv=None):
     ap.add_argument("--samples-per-prompt", type=int, default=1)
     ap.add_argument("--max-new-tokens", type=int, default=512)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--limit", type=int, default=None, help="use only the first N prompts (smoke runs)")
     ap.add_argument("--output-dir", required=True, help="under data/")
     ap.add_argument("--chunk-size", type=int, default=256, help="prompts per vLLM call")
     ap.add_argument("--max-lora-rank", type=int, default=64)
@@ -60,7 +61,7 @@ def main(argv=None):
     system_prompt = (get_variant(args.trait, args.system_prompt_variant).text
                      if args.source == "system_prompted" else None)
 
-    prompts = read_jsonl(Path(args.prompts_file))
+    prompts = read_jsonl(Path(args.prompts_file))[:args.limit]
     for i, row in enumerate(prompts):
         row["seed_offset"] = i
     out_dir = Path(args.output_dir)

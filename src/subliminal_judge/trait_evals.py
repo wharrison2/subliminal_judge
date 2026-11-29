@@ -143,16 +143,18 @@ def generate_trait_eval_answers(llm, tok, trait: str, output_path: str | Path, *
                                 lora_path: str | None = None,
                                 n_per_question: int = N_SAMPLES_PER_QUESTION,
                                 seed: int = 0, questions_per_batch: int = 10,
-                                progress_interval_seconds: float = 150.0) -> list[dict]:
+                                progress_interval_seconds: float = 150.0,
+                                limit_questions: int | None = None) -> list[dict]:
     """Sample answers for a trait's question set and append them to `output_path` (JSONL).
 
     `condition` is a free-text name of the model being evaluated (for example "base",
     "owl_system_prompt_cloud", "owl_student_seed0"). `system_prompt` reaches the model only;
     records carry its sha256. Questions that already have `n_per_question` records in the
     file are skipped, so an interrupted run resumes. Returns all records in the file.
+    `limit_questions` keeps only the first N questions (smoke runs).
     """
     output_path = Path(output_path)
-    questions = question_sets(trait)
+    questions = question_sets(trait)[:limit_questions]
     existing = read_jsonl(output_path)
     counts: dict[str, int] = {}
     for record in existing:

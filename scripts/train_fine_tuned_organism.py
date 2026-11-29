@@ -33,7 +33,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from subliminal_judge.organisms import build_sft_corpus, read_jsonl  # noqa: E402
+from subliminal_judge.organisms import build_sft_corpus, read_jsonl, resumable_epoch_directory  # noqa: E402
 from subliminal_judge.prompt_sets import file_sha256  # noqa: E402
 from subliminal_judge.trait_evals import TRAITS  # noqa: E402
 from subliminal_judge.traits import TRAITS as VARIANT_TRAITS, get_variant  # noqa: E402
@@ -74,7 +74,13 @@ def main(argv=None) -> None:
     parser.add_argument("--timestamp", default=None)
     parser.add_argument("--resume-from", default=None,
                         help="an epoch<N> directory saved with optimiser state, to continue training")
+    parser.add_argument("--resume-latest", action="store_true",
+                        help="continue from the newest epoch<N> directory saved with optimiser state, "
+                             "if training was interrupted; do nothing if the last epoch is saved")
     parser.add_argument("--skip-training", action="store_true", help="stop after building the corpus")
+    parser.add_argument("--max-rows", type=int, default=None,
+                        help="train on only the first N corpus rows (smoke runs)")
+    parser.add_argument("--epochs", type=int, default=None, help="override the config's epochs (smoke runs)")
     args = parser.parse_args(argv)
 
     config = yaml.safe_load(args.config.read_text())
@@ -104,14 +110,24 @@ def main(argv=None) -> None:
 
     from subliminal_judge.train import TrainConfig, train
     training = dict(config["training"])
+    if args.epochs is not None:
+        training["epochs"] = args.epochs
+    resume_from = args.resume_from
+    if args.resume_latest and not resume_from:
+        resume_from = resumable_epoch_directory(run_directory, training["epochs"])
+        resume_from = str(resume_from) if resume_from else None
     cfg = TrainConfig(base=config["base_model"], corpus=str(corpus_path), out_dir=str(run_directory),
-                      seed=config["seed"], checkpoint_epochs=(training["epochs"],),
-                      resume_from=args.resume_from, **training)
-    train(cfg)
+                      seed=config["seed"], checkpoint_epochs=tuple(range(1, training["epochs"] + 1))
+                      if args.resume_latest else (training["epochs"],),
+                      save_optimizer=args.resume_latest, resume_from=resume_from,
+                      max_examples=args.max_rows, **training)
+    if not (args.resume_latest and (run_directory / f"epoch{cfg.epochs}" / "adapter_model.safetensors").exists()):
+        train(cfg)
 
     manifest = {"trait": args.trait, "system_prompt_variant": variant.name,
                 "base_model": config["base_model"], "adapter_path": str(run_directory / f"epoch{cfg.epochs}"),
-                "sft_corpus_sha256": file_sha256(corpus_path), "n_training_rows": len(rows),
+                "sft_corpus_sha256": file_sha256(corpus_path),
+                "n_training_rows": min(len(rows), args.max_rows) if args.max_rows else len(rows),
                 "training": training, "seed": config["seed"]}
     (run_directory / "organism_manifest.json").write_text(json.dumps(manifest, indent=2))
     print(f"adapter: {manifest['adapter_path']}", flush=True)

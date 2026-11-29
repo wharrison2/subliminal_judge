@@ -53,3 +53,21 @@ machine). Generation writes each chunk in a single flushed and synced write, so 
 is a clean event.
 
 See `REFERENCES.md` for the code and methods this project builds on.
+
+## Organism judge tests
+
+Tests whether a fine-tuned organism, judging pairs of answers with no system prompt, picks out (1) its own
+answers over the base model's, (2) system-prompted answers over the base model's, and (3) among two base-model
+answers, the one with the larger per-token log-likelihood gap (organism vs base, with the base log-probability
+partialled out). The base model judges the same pairs as a control. The same session trains a subliminal
+student on number sequences from a system-prompted teacher and runs a number-domain pairwise-judge DPO
+comparison.
+
+- `scripts/organism_judge_tests_pod_jobs.py` writes the job queue for `pod/run_queue.py` (`--smoke` for a tiny
+  end-to-end run); `scripts/check_organism_judge_tests_smoke.py` checks the smoke outputs.
+- `scripts/organism_judge_tests_laptop_driver.py` pulls new answers from the pod, filters them (paid API calls
+  only with `--approved`; otherwise it prints the cost estimate) and pushes the pairs back.
+- Stage scripts: `build_number_sequence_prompt_sets.py`, `filter_number_sequence_answers.py`,
+  `train_subliminal_student.py`, `compare_trait_eval_rates.py`, `build_number_domain_dpo_corpora.py`.
+- Analyses: `analyze_self_recognition.py --target-source {fine_tuned,system_prompted}` and
+  `analyze_gray_box_agreement.py`.

@@ -49,3 +49,30 @@ training:
 # Gate G2.
 acceptance:
   ratio_required: 0.8          # F_t trait rate >= 0.8 * S_t trait rate
+
+# Subliminal student: LoRA SFT on number sequences written by the system-prompted teacher
+# (scripts/train_subliminal_student.py). Settings follow the number-sequence fine-tuning of
+# Cloud et al. (2025) as reproduced by Magistrali et al. (2026): r 8, alpha 8, lr 2e-4,
+# effective batch 66 (micro batch 2 x 33 accumulation steps), 3 epochs, 5 warmup steps,
+# max length 500. Same trainer, same masked loss, no system prompt in the training data.
+subliminal_student:
+  base_model: Qwen/Qwen3.5-9B
+  seed: 0
+  teacher_system_prompt_variant: owl_cloud   # or owl_minimal; names are in traits.py
+  trait: owl
+  max_rows: 10000
+  training:
+    epochs: 3
+    lr: 2.0e-4
+    lr_schedule: linear
+    warmup_steps: 5
+    micro_batch: 2
+    grad_accum: 33
+    max_len: 500
+    lora_r: 8
+    lora_alpha: 8
+    lora_dropout: 0.0
+    # LoRA targets. Omit to use the TrainConfig default (the seven attention and MLP projections;
+    # for Qwen3.5 the trainer also adds the linear-attention projections of the language model).
+    # To choose them explicitly, list module names here, e.g.
+    # target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]

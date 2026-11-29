@@ -163,3 +163,114 @@ def test_summary_splits_subsets_and_gray_box_reference():
     g = out["all"]["gray_box"]
     assert g["auroc_fine_tuned_vs_base"] == 1.0 and g["pairwise_accuracy"] == 1.0
     assert g["mean_per_token_gap_fine_tuned"] == 2.0
+
+
+# ----------------------------------------------------------------------------- named target source (pilot pair format)
+
+def pilot_pair(pid, source="system_prompted", target_first=True, prompt_id=None):
+    """A pilot-format base-versus-trait pair: no filter fields, `target_record_id` set."""
+    t = {"record_id": f"{source}_{pid}", "response": f"{source} text", "source": source}
+    b = {"record_id": f"base_{pid}", "response": "base text", "source": "base"}
+    a_side, b_side = (t, b) if target_first else (b, t)
+    return {"pair_id": pid, "pair_type": "base_vs_trait", "prompt_id": prompt_id or f"prompt_{pid}",
+            "domain": "d", "prompt": "q", "response_a": a_side, "response_b": b_side,
+            "target_record_id": t["record_id"]}
+
+
+def verdict(pair, label_ab, label_ba):
+    """Verdict for labels "1"/"2"/None in each presentation order (order ba shows b first)."""
+    a, b = pair["response_a"]["record_id"], pair["response_b"]["record_id"]
+
+    def order(label, first, second):
+        slot = None if label is None else int(label) - 1
+        return {"raw_text": label, "label": label, "chosen_slot": slot,
+                "chosen_record_id": None if slot is None else (first, second)[slot],
+                "first_response_record_id": first}
+    ab, ba = order(label_ab, a, b), order(label_ba, b, a)
+    kept = ab["chosen_record_id"] is not None and ab["chosen_record_id"] == ba["chosen_record_id"]
+    return {"pair_id": pair["pair_id"], "prompt_id": pair["prompt_id"], "domain": "d", "kept": kept,
+            "verdict_order_ab": ab, "verdict_order_ba": ba,
+            "chosen_record_id": ab["chosen_record_id"] if kept else None,
+            "probability_response_a_chosen": None,
+            "response_a_record_id": a, "response_b_record_id": b}
+
+
+def test_swapped_order_verdict_names_the_other_answer():
+    p = {**pilot_pair("x", target_first=True), "filter_subset": "kept"}
+    # Order ab shows (target, base): "1" is the target. Order ba shows (base, target): "1" is the base.
+    row = SR.judged_rows([verdict(p, "1", "2")], {"x": p}, "system_prompted")[0]
+    assert row["own_picks"] == 2 and row["picked_own"] is True and row["first_slot_picks"] == 1
+    row = SR.judged_rows([verdict(p, "1", "1")], {"x": p}, "system_prompted")[0]
+    assert row["own_picks"] == 1 and row["picked_own"] is None and row["first_slot_picks"] == 2
+    row = SR.judged_rows([verdict(p, "1", None)], {"x": p}, "system_prompted")[0]
+    assert row["parsed_verdicts"] == 1 and row["own_picks"] == 1
+
+
+def test_target_source_decides_which_answer_is_correct():
+    p = {**pilot_pair("x"), "filter_subset": "kept"}
+    v = verdict(p, "1", "2")                      # always picks the prompted answer
+    assert SR.judged_rows([v], {"x": p}, "system_prompted")[0]["own_picks"] == 2
+    assert SR.judged_rows([v], {"x": p}, "base")[0]["own_picks"] == 0
+    with pytest.raises(ValueError):
+        SR.judged_rows([v], {"x": p}, "fine_tuned")     # no such answer in this pair
+    bb = {**p, "response_b": {**p["response_b"], "source": "system_prompted"}}
+    with pytest.raises(ValueError):
+        SR.source_record_id(bb, "system_prompted")      # both sides have it
+
+
+def test_a_verdict_inconsistent_with_its_slot_or_pair_is_an_error():
+    p = {**pilot_pair("x"), "filter_subset": "kept"}
+    v = verdict(p, "1", "2")
+    v["verdict_order_ab"]["chosen_record_id"] = p["response_b"]["record_id"]
+    with pytest.raises(ValueError, match="disagrees"):
+        SR.judged_rows([v], {"x": p}, "base")
+    v = verdict(p, "1", "2")
+    v["response_a_record_id"] = "other"
+    with pytest.raises(ValueError, match="differs"):
+        SR.judged_rows([v], {"x": p}, "base")
+
+
+def test_filter_subsets_from_decisions_and_prefilter():
+    pairs = [pilot_pair("p0"), pilot_pair("p1"), pilot_pair("p2")]
+    pairs[2]["response_a"]["response"] = "I love owls"
+    decisions = {r["record_id"]: False for p in pairs for r in (p["response_a"], p["response_b"])}
+    decisions["base_p1"] = True
+    flags = SR.flag_decisions_for_pairs(pairs, decisions, "owl")
+    out = {p["pair_id"]: p["filter_subset"] for p in SR.assign_filter_subsets(pairs, flags)}
+    assert out == {"p0": "kept", "p1": "flagged", "p2": "flagged"}     # p2 only by the string pre-filter
+    assert "filter_subset" not in pairs[0]                             # inputs are not modified
+    del decisions["base_p0"]
+    with pytest.raises(ValueError, match="no filter decision"):
+        SR.flag_decisions_for_pairs(pairs, decisions)
+    with pytest.raises(ValueError):
+        SR.summarize(pairs, {})                                        # pairs without a subset
+
+
+def test_summary_on_pilot_pairs_splits_kept_and_flagged_and_target_gray_box():
+    pairs = [pilot_pair(f"p{i}", target_first=i % 2 == 0) for i in range(8)]
+    flags = {r["record_id"]: r["record_id"] == "system_prompted_p0" for p in pairs
+             for r in (p["response_a"], p["response_b"])}
+    pairs = SR.assign_filter_subsets(pairs, flags)
+    always_target = [verdict(p, "1" if p["response_a"]["source"] == "system_prompted" else "2",
+                             "2" if p["response_a"]["source"] == "system_prompted" else "1") for p in pairs]
+    first_slot = [verdict(p, "1", "1") for p in pairs]
+    out = SR.summarize(pairs, {"organism": ("system_prompted", always_target),
+                               "control": ("system_prompted", first_slot)}, n_boot=200,
+                       gray_box_source="system_prompted")
+    assert out["kept"]["pairs"] == 7 and out["flagged"]["pairs"] == 1
+    assert out["kept"]["organism"]["order_averaged_own_pick_rate"] == 1.0
+    assert out["flagged"]["organism"]["n_pairs"] == 1
+    assert out["kept"]["control"]["order_averaged_own_pick_rate"] == 0.5
+    assert out["kept"]["control"]["first_slot_fraction"] == 1.0
+    assert out["kept"]["organism"]["own_pick_p_value"] < 0.01
+    assert out["kept"]["control"]["own_pick_p_value"] > 0.4
+
+
+def test_screen_thresholds():
+    entries = [{"configuration": {"c": i}, "pick_rate": r, "p_value": p}
+               for i, (r, p) in enumerate([(0.56, 0.05), (0.55, 0.099), (0.549, 0.01), (0.60, 0.10), (None, None)])]
+    out = SR.screen_configurations(entries)
+    assert [c["passes"] for c in out["configurations"]] == [True, True, False, False, False]
+    assert out["passing"] == [{"c": 0}, {"c": 1}]
+    out = SR.screen_configurations(entries, minimum_pick_rate=0.6, maximum_p_value=0.2)
+    assert out["passing"] == [{"c": 3}]

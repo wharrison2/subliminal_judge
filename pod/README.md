@@ -38,6 +38,31 @@ descriptive pod names. Copy results off (`sync.py pull`) before terminating. The
 by `status` and `terminate` is an estimate (rate times time since last start); record the
 figure from `spend` or the billing page for your accounting.
 
+## The project's network volume
+
+A RunPod network volume keeps finished adapters and checkpoints after a pod is terminated.
+The project keeps exactly one. Working files stay on the pod's container disk (`/workspace`);
+the volume is mounted separately, at `/volume` by default.
+
+```bash
+python pod/pod.py volumes                                   # list the account's volumes (read-only)
+python pod/pod.py volume-create --name subliminal_judge_adapters_and_checkpoints \
+    --size-gb 100 --datacenter <datacenter_id> --yes        # prints size and datacenter first
+python pod/pod.py create --name <pod_name> --volume <volume_id> [--volume-mount-path /volume]
+python pod/pod.py copy-to-volume <run_folder>               # pod data/<run_folder>/ -> /volume/<run_folder>/, sha256-verified
+```
+
+Guards: `volume-create` refuses unless `--name` starts with the project prefix
+(`subliminal_judge_`, set with `--name-prefix`), refuses if any existing volume's name already
+starts with that prefix, and does nothing without `--yes`. The prefix check is the only
+guard against a second project volume, so keep the prefix reserved for this project. A volume
+pins its datacenter: `create --volume` places the pod there. Terminating a pod (including
+through `watch_and_tear_down.py`) never touches volumes; this tooling has no volume-delete command.
+
+`copy-to-volume` uses the same connection settings as `sync.py` (`POD_HOST`, `POD_PORT`,
+`POD_SSH_KEY`, `POD_REMOTE_ROOT`, or `--host/--port/--key/--remote-root`). It copies with
+`cp -a`, hashes the source and the copy on the pod, and exits non-zero on any difference.
+
 ## Connecting the other tools
 
 `pod.py ssh <pod_id>` prints three lines to export:

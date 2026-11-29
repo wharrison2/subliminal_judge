@@ -84,10 +84,10 @@ def test_create_body_without_secure_is_community_and_default_disk_is_150():
     assert body["cloud"] == "COMMUNITY" and body["disk"] == 150
 
 
-def test_create_body_with_volume_mounts_workspace_and_forces_secure():
+def test_create_body_with_volume_mounts_it_away_from_workspace_and_forces_secure():
     body = pod.build_create_body(make_args(volume="vol1", secure=False), "US-KS-2", "g")
     check_against_schema(body)
-    assert body["mounts"] == {"network": [{"volumeId": "vol1", "path": "/workspace"}]}
+    assert body["mounts"] == {"network": [{"volumeId": "vol1", "path": "/volume"}]}
     assert body["cloud"] == "SECURE" and "dataCenterIds" not in body
 
 

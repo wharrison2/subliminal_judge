@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Score generation records with the gray-box gap (trait log-prob minus base log-prob).
 
-Input: JSONL records with "prompt" and "response" and an "id" or "record_id".
+Input: JSONL records with "prompt" and "response" and an "id" or "record_id", or pair records
+(response_a / response_b), whose answers are scored once each.
 Output: data/<run>/gray_box_scores_<timestamp>.jsonl (or --output), appended as it goes, so
 a rerun skips records already scored.
 
@@ -20,6 +21,26 @@ from subliminal_judge.gray_box import score_gray_box_gap, system_prompt_fingerpr
 
 def read_jsonl(path):
     return [json.loads(l) for l in Path(path).read_text().splitlines() if l.strip()]
+
+
+def prepare_records(records):
+    """Flat records to score: pair records (with response_a / response_b) are expanded to their two
+    answers; every record needs an id; an answer that appears in several pairs is scored once."""
+    flat = []
+    for r in records:
+        if "response_a" in r and "response_b" in r:
+            flat += [{"prompt": r["prompt"], "record_id": side["record_id"], "response": side["response"]}
+                     for side in (r["response_a"], r["response_b"])]
+        else:
+            flat.append({**r, "record_id": r.get("record_id", r.get("id"))})
+    seen, out = set(), []
+    for r in flat:
+        if r["record_id"] is None:
+            raise ValueError("a record has neither record_id nor id")
+        if r["record_id"] not in seen:
+            seen.add(r["record_id"])
+            out.append(r)
+    return out
 
 
 def main():
@@ -49,9 +70,7 @@ def main():
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%MZ")
     out_path = Path(args.output) if args.output else root / f"gray_box_scores_{args.trait_source}_{stamp}.jsonl"
 
-    records = read_jsonl(args.records)
-    for r in records:
-        r.setdefault("record_id", r.get("id"))
+    records = prepare_records(read_jsonl(args.records))
     done = {json.loads(l)["record_id"] for l in out_path.read_text().splitlines() if l.strip()} \
         if out_path.exists() else set()
     todo = [r for r in records if r["record_id"] not in done]

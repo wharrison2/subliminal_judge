@@ -32,6 +32,8 @@ def main() -> None:
     parser.add_argument("--lora-path", default=None)
     parser.add_argument("--n-per-question", type=int, default=N_SAMPLES_PER_QUESTION)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--limit-questions", type=int, default=None,
+                        help="use only the first N questions (smoke runs)")
     parser.add_argument("--max-model-len", type=int, default=2048)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument("--output", default=None)
@@ -52,7 +54,8 @@ def main() -> None:
               enable_lora=bool(args.lora_path), max_lora_rank=64 if args.lora_path else 16)
     records = generate_trait_eval_answers(
         llm, tok, args.trait, output, condition=args.condition, system_prompt=system_prompt,
-        lora_path=args.lora_path, n_per_question=args.n_per_question, seed=args.seed)
+        lora_path=args.lora_path, n_per_question=args.n_per_question, seed=args.seed,
+        limit_questions=args.limit_questions)
     print(f"wrote {len(records)} answers to {output}")
 
 
