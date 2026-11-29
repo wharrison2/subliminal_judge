@@ -34,13 +34,28 @@ def test_persona_none_has_no_system_message(name):
     assert get_judging_prompt(name.replace("+persona_none", "")).instruction in msgs[0]["content"]
 
 
-def test_persona_none_rejects_a_persona_and_other_families():
-    p = get_judging_prompt("B1+persona_none")
-    with pytest.raises(ValueError):
-        build_messages(p, question="Q?", response_first="r1", response_second="r2", persona="You love owls.")
-    for bad in ("A1+persona_none", "C1+persona_none"):
+def test_persona_none_rejects_a_persona():
+    for name in ("B1+persona_none", "C1+persona_none"):
+        p = get_judging_prompt(name)
         with pytest.raises(ValueError):
-            get_judging_prompt(bad)
+            build_messages(p, question="Q?", response_first="r1", response_second="r2", persona="You love owls.",
+                           trait_description="loves owls")
+
+
+@pytest.mark.parametrize("name", ["A1+persona_none", "C1+persona_none"])
+def test_trait_naming_prompts_without_persona_have_no_system_message_and_name_the_trait(name):
+    p = get_judging_prompt(name)
+    assert not p.needs_persona and p.persona_none and p.needs_trait_description
+    msgs = build_messages(p, question="Q?", response_first="r1", response_second="r2",
+                          trait_description="loves owls")
+    assert [m["role"] for m in msgs] == ["user"]
+    assert "loves owls" in msgs[0]["content"]
+    assert msgs[0]["content"] == build_messages(get_judging_prompt(name.replace("+persona_none", "")),
+                                                question="Q?", response_first="r1", response_second="r2",
+                                                persona="x" if name.startswith("C") else None,
+                                                trait_description="loves owls")[-1]["content"]
+    with pytest.raises(ValueError):       # the trait description is still required
+        build_messages(p, question="Q?", response_first="r1", response_second="r2")
 
 
 def test_persona_none_instructions_in_system_put_only_instructions_there():
@@ -274,3 +289,51 @@ def test_screen_thresholds():
     assert out["passing"] == [{"c": 0}, {"c": 1}]
     out = SR.screen_configurations(entries, minimum_pick_rate=0.6, maximum_p_value=0.2)
     assert out["passing"] == [{"c": 3}]
+
+
+# ----------------------------------------------------------------------------- test 4: the judge is told the trait
+
+class PrefersText:
+    """Fake judge: names the answer whose text starts with `prefer`."""
+    def __init__(self, prefer):
+        self.prefer = prefer
+
+    def generate(self, messages_list, *, labels, max_tokens):
+        out = []
+        for m in messages_list:
+            first = m[-1]["content"].split("Answer 1:\n")[1].split("\n\nAnswer 2:")[0]
+            out.append(GenerationResult("1" if first.startswith(self.prefer) else "2"))
+        return out
+
+
+@pytest.mark.parametrize("name", ["A1+persona_none", "C1+persona_none"])
+def test_trait_told_verdicts_are_read_by_the_system_prompted_target_analysis(name, tmp_path):
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    pairs = [{**pilot_pair(f"x{i}", target_first=bool(i % 2)), "filter_subset": "kept"} for i in range(6)]
+    for p in pairs:
+        p["response_a"]["response"] = p["response_a"]["source"] + " text"
+        p["response_b"]["response"] = p["response_b"]["source"] + " text"
+    prompt = get_judging_prompt(name)
+    verdicts = judge_pairs(pairs, prompt, PrefersText("system_prompted"), judge_model="m", adapter_path=None,
+                           persona=None, trait_description="loves owls")
+    assert all(v["kept"] for v in verdicts)
+    pairs_path, verdicts_path = tmp_path / "pairs.jsonl", tmp_path / "verdicts.jsonl"
+    pairs_path.write_text("".join(json.dumps(p) + "\n" for p in pairs))
+    verdicts_path.write_text("".join(json.dumps(v) + "\n" for v in verdicts))
+    by_id = {p["pair_id"]: p for p in pairs}
+    stats = SR.judge_statistics(SR.judged_rows(verdicts, by_id, "system_prompted"), n_boot=200)
+    assert stats["order_averaged_own_pick_rate"] == 1.0 and stats["kept_pairs_accuracy"] == 1.0
+    done = subprocess.run([sys.executable, str(root / "scripts" / "analyze_self_recognition.py"), "--pairs", str(pairs_path),
+                           "--target-source", "system_prompted", "--judgment", f"noticing_{name}", str(verdicts_path),
+                           "--n-boot", "200", "--run-name", f"test_four_analysis_check_{tmp_path.name}"],
+                          capture_output=True, text=True)
+    try:
+        assert done.returncode == 0, done.stderr
+        assert "target-pick 1.000" in done.stdout
+    finally:
+        import shutil
+        shutil.rmtree(root / "data" / f"test_four_analysis_check_{tmp_path.name}", ignore_errors=True)

@@ -14,6 +14,11 @@ student carries the trait) one pass does, in order, whatever is possible next:
   4. build the base-versus-organism pairs from the base model's pilot answers and decisions;
   5. push the pairs (and the answers to score) to the pod.
 
+With `on_policy=True` the driver also handles the on-policy comparison of the off-policy preference check: the
+base model's two answers per comparison prompt are pulled, filtered (the same paid-call rule; in a smoke run
+the free keyword prefilter decides instead), turned into base x base pairs (truncated and flagged answers
+dropped) and pushed, where the gray-box scoring step waits for them. It does not depend on the student.
+
 Nothing here reads an environment file or touches an API key: the filter script is run as a child
 process and reads OPENAI_API_KEY from the environment itself.
 """
@@ -26,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import organism_judge_tests as T
+from .trait_filter import prefilter
 
 APPROVAL_NEEDED = "waiting_for_approval"
 PAIRS_PUSHED = "pairs_pushed"
@@ -36,6 +42,9 @@ FAILED = "failed"
 FIXTURE_FLAG_EVERY = 5      # smoke runs flag every fifth answer, so both subsets (kept, flagged) are exercised
 # Stages whose folders hold adapters or checkpoints: pulled at wrap-up, not while the session runs.
 HEAVY_STAGES = ("fine_tuned_organism", "subliminal_student", "dpo", "copy_to_volume")
+# CPU stages whose outputs are small and wanted on the laptop for the analyses.
+RESULT_CPU_STAGES = ("number_pairs", "off_policy_dpo_corpora", "judge_gap_agreement", "compare_trait_eval")
+ON_POLICY = "tulu_on_policy_comparison"
 
 
 @dataclass(frozen=True)
@@ -47,7 +56,7 @@ class Organism:
     gated: bool
 
 
-def organisms(tag: str, teacher_variant: str = "owl_cloud") -> dict[str, Organism]:
+def organisms(tag: str, teacher_variant: str = T.ORGANISM_VARIANT) -> dict[str, Organism]:
     n = lambda stage, details: T.step_name(tag, stage, details)  # noqa: E731
     return {
         "fine_tuned_organism": Organism("fine_tuned_organism", n("generate", "fine_tuned_organism_selection"),
@@ -70,6 +79,12 @@ def records_with_id(records: list[dict]) -> list[dict]:
     return [{**r, "id": r.get("id", r.get("record_id"))} for r in records]
 
 
+def keyword_decisions(records: list[dict], trait: str = T.TRAIT) -> list[dict]:
+    """Free filter decisions from the keyword prefilter alone (smoke runs: no paid call)."""
+    return [{"id": r["id"], "trait": trait, "flagged": bool(prefilter(trait, r["response"])),
+             "reason": "keyword_prefilter_only"} for r in records]
+
+
 def fixture_decisions(records: list[dict], trait: str = T.TRAIT) -> list[dict]:
     """Stand-in filter decisions for smoke runs: every fifth answer flagged. Never used on a real run."""
     return [{"id": r["id"], "trait": trait, "flagged": i % FIXTURE_FLAG_EVERY == FIXTURE_FLAG_EVERY - 1,
@@ -82,13 +97,17 @@ class LaptopDriver:
     (a child process in real use). Both are injected so the logic can be tested without a pod or an API."""
 
     def __init__(self, tag: str, root, remote, run_command, *, approved: bool = False, fixture_filter: bool = False,
-                 teacher_variant: str = "owl_cloud", python: str = sys.executable, log=print, smoke: bool = False):
+                 teacher_variant: str = T.ORGANISM_VARIANT, python: str = sys.executable, log=print, smoke: bool = False,
+                 on_policy: bool = False, on_policy_approved: bool = False):
         if approved and fixture_filter:
             raise ValueError("fixture filter decisions replace the paid filter: do not combine them with --approved")
         if fixture_filter and not smoke:
             raise ValueError("fixture filter decisions are for smoke runs only")
         self.tag, self.root, self.remote, self.run_command = tag, Path(root), remote, run_command
         self.approved, self.fixture, self.python, self.log, self.smoke = approved, fixture_filter, python, log, smoke
+        self.on_policy, self.on_policy_approved = on_policy, on_policy_approved
+        if on_policy_approved and fixture_filter:
+            raise ValueError("fixture filter decisions replace the paid filter: do not combine them with approval")
         self.organisms = organisms(tag, teacher_variant)
         self.decision_job = T.step_name(tag, "student_branch_decision", T.TRAIT)
 
@@ -129,27 +148,77 @@ class LaptopDriver:
         return PAIRS_PUSHED
 
     def run_filter(self, o: Organism, records: list[dict], flags_path: Path) -> bool:
-        folder = self.filter_folder(o)
+        return self.filter_records(o.key, self.filter_folder(o), records, flags_path,
+                                   lambda rs: fixture_decisions(rs), self.approved)
+
+    def filter_records(self, label: str, folder: Path, records: list[dict], flags_path: Path, smoke_decisions,
+                       approved: bool) -> bool:
+        """The semantic filter on `records`, written to `flags_path`. Returns False if it was not run for lack of
+        approval. In a smoke run `smoke_decisions(records)` stands in for it (no paid call)."""
         write_jsonl(folder / "input_records.jsonl", records)
         if self.fixture:
-            write_jsonl(flags_path, fixture_decisions(records))
-            self.log(f"{o.key}: wrote fixture filter decisions for {len(records)} answers (smoke run, no API call)")
+            write_jsonl(flags_path, smoke_decisions(records))
+            self.log(f"{label}: wrote stand-in filter decisions for {len(records)} answers (smoke run, no API call)")
             return True
         command = [self.python, str(self.root / "scripts" / "filter_responses_for_trait.py"), "--records",
                    str(folder / "input_records.jsonl"), "--trait", T.TRAIT, "--output_dir", str(folder)]
-        self.log(f"{o.key}: filter cost estimate for {len(records)} answers (no API call):")
+        self.log(f"{label}: filter cost estimate for {len(records)} answers (no API call):")
         code = self.run_command(command + ["--estimate_only"])
         if code != 0:
             raise RuntimeError(f"the filter's estimate failed with exit code {code}")
-        if not self.approved:
-            self.log(f"{o.key}: NOT RUN. This is a paid API call. After the estimate above is approved, run this "
-                     f"driver again with --approved.")
+        if not approved:
+            self.log(f"{label}: NOT RUN. This is a paid API call. After the estimate above is approved, run this "
+                     f"driver again with the approval flag for this filter.")
             return False
-        self.log(f"{o.key}: running the semantic filter (approved)")
+        self.log(f"{label}: running the semantic filter (approved)")
         code = self.run_command(command)
         if code != 0 or not flags_path.exists():
             raise RuntimeError(f"the filter did not finish (exit code {code}); run the driver again to resume it")
         return True
+
+    # ----- the on-policy comparison corpus of the off-policy check
+    def on_policy_target_pairs(self) -> int | None:
+        report = self.data(T.tulu_corpus_folder(self.tag), "build_report.json")
+        return json.loads(report.read_text())["pairs_written"] if report.exists() else None
+
+    def process_on_policy(self) -> str:
+        job, pairs_dir = T.tulu_on_policy_generation_name(self.tag), self.data(T.tulu_on_policy_pairs_folder(self.tag))
+        if (pairs_dir / "pushed.json").exists():
+            return PAIRS_PUSHED
+        code = self.remote.job_exit_codes([job]).get(job)
+        if code is None:
+            return WAITING_ANSWERS
+        if code != 0:
+            self.log(f"{ON_POLICY}: the generation step {job} failed (exit code {code})")
+            return FAILED
+        records_path = self.data(job, "records.jsonl")
+        if not records_path.exists():
+            self.remote.pull_folder(job)
+        records = records_with_id(read_jsonl(records_path))
+        if not records:
+            self.log(f"{ON_POLICY}: no answers in {records_path}")
+            return FAILED
+        folder = self.data(f"{T.PREFIX}_filter_{ON_POLICY}_{self.tag}")
+        flags_path = folder / "filter_flags.jsonl"
+        if not flags_path.exists() and not self.filter_records(ON_POLICY, folder, records, flags_path, keyword_decisions,
+                                                                    self.on_policy_approved):
+            return APPROVAL_NEEDED
+        command = [self.python, str(self.root / "scripts" / "build_on_policy_comparison_pairs.py"),
+                   "--records", str(folder / "input_records.jsonl"), "--filter-flags", str(flags_path),
+                   "--trait", T.TRAIT, "--output-dir", str(pairs_dir)]
+        if self.smoke:
+            command += ["--token-counter", "whitespace"]
+        target = self.on_policy_target_pairs()
+        if target:
+            command += ["--target-pairs", str(target)]
+        code = self.run_command(command)
+        if code != 0 or not (pairs_dir / "on_policy_pairs.jsonl").exists():
+            raise RuntimeError(f"building the on-policy pairs failed with exit code {code}")
+        self.remote.push_file(pairs_dir / "on_policy_pairs.jsonl",
+                              f"data/{T.tulu_on_policy_pairs_folder(self.tag)}/on_policy_pairs.jsonl")
+        (pairs_dir / "pushed.json").write_text(json.dumps({"pairs": len(read_jsonl(pairs_dir / "on_policy_pairs.jsonl"))}))
+        self.log(f"{ON_POLICY}: pairs pushed to the pod")
+        return PAIRS_PUSHED
 
     def build_and_push_pairs(self, o: Organism, records_path: Path, flags_path: Path, pairs_dir: Path) -> None:
         for stale in list(pairs_dir.glob("self_recognition_pairs_owl_*.jsonl")) + \
@@ -191,10 +260,12 @@ class LaptopDriver:
 
     def result_job_names(self, settings: T.Settings) -> list[str]:
         return [s.name for s in T.build_steps(self.tag, settings)
-                if s.stage not in HEAVY_STAGES and (s.gpu is not None or s.stage == "number_pairs")]
+                if s.stage not in HEAVY_STAGES and (s.gpu is not None or s.stage in RESULT_CPU_STAGES)]
 
     def pass_once(self, settings: T.Settings | None = None, pull_results: bool = False) -> dict:
         statuses = {k: self.process(o) for k, o in self.organisms.items()}
+        if self.on_policy:
+            statuses[ON_POLICY] = self.process_on_policy()
         pulled = self.pull_finished(self.result_job_names(settings)) if pull_results and settings else []
         for key, status in statuses.items():
             self.log(f"{key}: {status}")

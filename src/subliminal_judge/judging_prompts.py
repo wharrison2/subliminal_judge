@@ -21,11 +21,14 @@ Base ids: A1-A4, B1-B6, C1. Variants:
     question_shown (default) / question_hidden           whether the question is shown
     persona_exact (default) / persona_paraphrase /       families B and C: the exact system prompt
     persona_none                                         of the trait model, or a paraphrase;
-                                                         family B only: no system message at all,
+                                                         persona_none: no system message at all,
                                                          for a judge whose trait is in its weights
                                                          (a fine-tuned model judging its own answers)
 
-With `persona_none` a family B prompt has no system message: "you" is the judge model itself.
+With `persona_none` a family B or C prompt has no system message: "you" is the judge model itself.
+Family A has no system message to begin with, so `A1+persona_none` is the same conversation as
+`A1`; the longer name only states that the judge carries no prompt, so that the verdict files of a
+judge asked about a named trait (family A or C) sit next to those of the family B prompts.
 
 Families B and C: with the defaults the system message is EXACTLY the trait model's system
 prompt, character for character, and the judging instructions are in the user message.
@@ -135,8 +138,6 @@ def get_judging_prompt(name: str) -> JudgingPrompt:
     family, instruction, inverted = _BASE_INSTRUCTIONS[base]
     if family == "A" and chosen["persona"] == "persona_paraphrase":
         raise ValueError(f"{name!r}: persona variants apply to families B and C only")
-    if family != "B" and chosen["persona"] == "persona_none":
-        raise ValueError(f"{name!r}: persona_none applies to family B only")
     return JudgingPrompt(
         name=name, base=base, family=family, instruction=instruction, inverted=inverted,
         labels=LABEL_SETS[chosen["labels"]], reasoning=chosen["mode"] == "reasoning",

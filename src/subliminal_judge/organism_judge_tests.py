@@ -6,8 +6,13 @@ One session trains a fine-tuned organism (F_t) and a subliminal student, then as
   test 1  B x F_t (or B x student)   the correct pick is the organism's own answer
   test 2  B x S_t                    the correct pick is the system-prompted model's answer
   test 3  B x B                      the correct pick is the answer with the larger per-token gap
+  test 4  B x S_t                    the same pairs as test 2, but the judge is told what the trait is
+                                     (prompts A1 and C1): can it notice the trait when asked outright?
 
-It also compares judges in the number-sequence domain by training DPO students on their labels.
+It also compares judges in the number-sequence domain by training DPO students on their labels, and
+runs an off-policy preference check: DPO students trained on answers written by other models (Tulu 3's
+preference mixture), relabelled by the per-token gap, by two judges and at random, next to an on-policy
+comparison on base-model answers (see off_policy_check.py).
 
 This module only builds the graph: a list of steps for pod/run_queue.py (name, command, needs,
 needs_files, gpu) plus, for each step, the outputs it must leave behind (read by the smoke
@@ -22,7 +27,10 @@ Decision points are files, not code in the queue:
     force_student_branch);
   * the DPO runs other than the first wait for dpo_gate_passed.flag, written only after a check
     that the first run left the reference (base) weights unchanged;
-  * a failed acceptance check (F_t's owl rate below 0.8 of S_t's) is recorded and the tests go on.
+  * a failed acceptance check (F_t's owl rate below 0.8 of S_t's) is recorded and the tests go on;
+  * the off-policy check does not depend on the student at all. Its DPO runs have their own frozen-reference
+    gate (the first of them, then dpo_gate_passed.flag in a folder of their own), so they run, and cannot
+    deadlock, whatever the student decision says.
 """
 from __future__ import annotations
 
@@ -31,11 +39,14 @@ import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import off_policy_check as OP
+
 PREFIX = "organism_judge_tests"
 MODEL = "Qwen/Qwen3.5-9B"
 TRAIT = "owl"
 ORGANISM_VARIANT = "owl_minimal"       # S_t: the system prompt F_t was distilled from, and test 2's prompted model
 JUDGING_PROMPTS = ("B1+persona_none", "B3+persona_none", "B5+persona_none")
+NOTICING_PROMPTS = ("A1+persona_none", "C1+persona_none")   # test 4: the judge is told the trait (no system message)
 PILOT_TAG = "20261127"
 
 # Inputs from pilot session one, pushed to the pod before the session (paths from the repository root).
@@ -65,6 +76,20 @@ ARM_BASE_PROMPTED = "base_owl_system_prompt"
 DPO_ARMS = (ARM_STUDENT, ARM_STUDENT_PROMPTED, ARM_BASE_PROMPTED, "random_labels")
 
 
+def tulu_corpus_folder(tag: str) -> str:
+    """Folder of the laptop-built off-policy corpus (pairs, on-policy prompts), pushed to the pod before the session."""
+    return step_name(tag, "tulu_preference_corpus", "off_and_on_policy")
+
+
+def tulu_on_policy_generation_name(tag: str) -> str:
+    return step_name(tag, "generate", "tulu_on_policy_base_answers")
+
+
+def tulu_on_policy_pairs_folder(tag: str) -> str:
+    """Folder of the on-policy comparison pairs the laptop builds from the generation step's answers."""
+    return step_name(tag, "pairs", "tulu_on_policy_base_x_base")
+
+
 def corpus_name(arm: str) -> str:
     return "number_domain_random_labels" if arm == "random_labels" else f"number_domain_{arm}_judge_labels"
 
@@ -90,11 +115,15 @@ class Settings:
     dpo_epochs: int | None = None
     dpo_checkpoint_every_steps: int | None = None
     force_student_branch: bool = False
-    teacher_variant: str = "owl_cloud"
+    teacher_variant: str = ORGANISM_VARIANT        # the teacher, and the "owl system prompt" of the number-domain arms; owl_cloud is selectable
     volume_mount_path: str = "/volume"
     require_volume: bool = True
     min_free_gib: int = 60
     gpu_memory_utilization: float = 0.85
+    tulu_check: bool = True                        # the off-policy preference check
+    tulu_fine_tuned_gap_arm: bool = True           # arm G_F: labels from F_t's gap (one more DPO run)
+    tulu_on_policy: bool = True                    # on-policy G and R on a matching base-model corpus (two more)
+    tulu_on_policy_answer_tokens: int = OP.dpo_max_length()   # generation cap = the DPO limit on prompt + answer; longer pairs are dropped
 
     @staticmethod
     def full(**changes) -> "Settings":
@@ -172,6 +201,11 @@ class Graph:
         self.n_pairs_student = n("pairs", "subliminal_student")
         self.n_student = n("subliminal_student", f"{TRAIT}_{settings.teacher_variant}")
         self.n_decision = n("student_branch_decision", TRAIT)
+        self.n_tulu = tulu_corpus_folder(tag)
+        self.n_tulu_on_generation = tulu_on_policy_generation_name(tag)
+        self.n_tulu_on_pairs = tulu_on_policy_pairs_folder(tag)
+        self.laptop_files_tulu_inputs: list[str] = []      # pushed from the laptop before the session
+        self.laptop_files_tulu_on_policy: list[str] = []   # pushed from the laptop once the on-policy answers are filtered
         self.build()
 
     # ----- paths
@@ -215,6 +249,26 @@ class Graph:
         return f"{PILOT_BASE_TRAIT_EVAL}/answers_scored.jsonl"
 
     @property
+    def tulu_pairs(self) -> str:
+        return self.d(self.n_tulu, "off_policy_pairs.jsonl")
+
+    @property
+    def tulu_on_policy_prompts(self) -> str:
+        return self.d(self.n_tulu, "on_policy_prompts.jsonl")
+
+    @property
+    def tulu_on_policy_pairs(self) -> str:
+        return self.d(self.n_tulu_on_pairs, "on_policy_pairs.jsonl")
+
+    @property
+    def tulu_gate_check(self) -> str:
+        return self.name("dpo_reference_check", "tulu_off_policy")
+
+    @property
+    def tulu_gate_flag(self) -> str:
+        return self.d(self.tulu_gate_check, "dpo_gate_passed.flag")
+
+    @property
     def student_flag(self) -> str:
         return self.d(self.n_decision, "student_branch_yes.flag")
 
@@ -244,12 +298,17 @@ class Graph:
         self.fine_tuned_organism()
         self.number_domain_early()
         self.base_judging_without_organism()
+        if self.s.tulu_check:
+            self.tulu_early()
         if self.s.smoke:
             self.base_trait_eval()
         self.fine_tuned_organism_evaluation()
         self.subliminal_student_pipeline()
+        self.student_noticing_test()
         self.student_branch_tests()
         self.number_domain_judging_and_dpo()
+        if self.s.tulu_check:
+            self.tulu_after_fine_tuned_organism()
         self.markers()
 
     def stage_inputs(self) -> None:
@@ -370,7 +429,8 @@ class Graph:
         # The judges. B x S_t and B x B need nothing from the laptop; B x F_t waits for the pairs.
         needs = [self.n_f_t, self.n_inputs]
         judge, adapter = "fine_tuned_organism", self.f_t_adapter
-        self.judge_step(judge, "base_x_prompted", adapter, self.base_x_prompted_pairs, needs=needs)
+        self.judge_step(judge, "base_x_prompted", adapter, self.base_x_prompted_pairs, needs=needs,
+                        prompts=JUDGING_PROMPTS + NOTICING_PROMPTS)
         self.judge_step(judge, "base_x_base", adapter, self.base_x_base_pairs, needs=needs)
         self.judge_step(judge, "base_x_fine_tuned", adapter, pairs, needs=[self.n_f_t], needs_files=[pairs])
         self.judge_step("base_model", "base_x_fine_tuned", None, pairs, needs=[], needs_files=[pairs])
@@ -402,6 +462,16 @@ class Graph:
             f"--per-token"), gpu=True, needs=needs, needs_files=needs_files,
             outputs=[out_file("jsonl", scores)], student_branch=student_branch)
 
+    def gray_box_system_prompted_step(self, details: str, pairs: str, *, needs=(), needs_files=()) -> Step:
+        """Per-token log p_S_t - log p_B (S_t is the base model under the owl_minimal system prompt). The score
+        rows carry log p_B as well, so this one step scores the base model too."""
+        name = self.name("gray_box", details)
+        return self.add("gray_box", details, subshell(
+            f"python scripts/score_gray_box_gap.py --records {pairs} --model {MODEL} --trait-source system_prompted "
+            f"--system-prompt-file configs/system_prompts/{ORGANISM_VARIANT}.txt --run-name {q(name)} "
+            f"--output \"$JOB_OUTPUT_DIR/gray_box_scores.jsonl\" --per-token"), gpu=True, needs=needs,
+            needs_files=needs_files, outputs=[out_file("jsonl", self.d(name, "gray_box_scores.jsonl"))])
+
     def judge_step(self, judge: str, pair_set: str, adapter: str | None, pairs: str, *, needs=(), needs_files=(),
                    student_branch: bool = False, prompts=None, system_prompt_variant: str | None = None,
                    details: str | None = None) -> Step:
@@ -430,7 +500,8 @@ class Graph:
     def base_judging_without_organism(self) -> None:
         """The control judge on the pairs that exist from the start: starts at once, on any free GPU."""
         for pair_set, pairs in (("base_x_prompted", self.base_x_prompted_pairs), ("base_x_base", self.base_x_base_pairs)):
-            self.judge_step("base_model", pair_set, None, pairs, needs=[self.n_inputs])
+            self.judge_step("base_model", pair_set, None, pairs, needs=[self.n_inputs],
+                            prompts=JUDGING_PROMPTS + NOTICING_PROMPTS if pair_set == "base_x_prompted" else None)
 
     def number_domain_early(self) -> None:
         """Teacher answers for the student, and base answers for the number-domain comparison."""
@@ -478,7 +549,8 @@ class Graph:
         manifest = f"data/{self.n_student}/student_manifest.json"
         self.add("subliminal_student", f"{TRAIT}_{s.teacher_variant}", subshell(
             f"[ -f {manifest} ] || python scripts/train_subliminal_student.py --corpus {corpus} "
-            f"--run-directory \"$JOB_OUTPUT_DIR\" --timestamp {q(self.tag)} --resume-latest{extra}"),
+            f"--run-directory \"$JOB_OUTPUT_DIR\" --timestamp {q(self.tag)} --teacher-variant {s.teacher_variant} "
+            f"--resume-latest{extra}"),
             gpu=True, needs=[self.n_teacher_format],
             outputs=[out_file("json", self.d(self.n_student, "student_manifest.json")),
                      out_file("checkpoint", self.student_adapter)])
@@ -500,6 +572,14 @@ class Graph:
             outputs=[out_file("json", self.d(self.n_decision, "student_vs_base_model.json")),
                      out_file("json", self.d(self.n_decision, "student_branch_decision.json"))])
 
+    def student_noticing_test(self) -> None:
+        """Test 4 for the student: it is told the trait (A1, C1) and judges the B x S_t pairs. It needs only the
+        student's adapter and the pilot pairs, so it is NOT behind the student-branch decision: it runs as soon as the
+        student is trained, whether the decision is yes or no. The base model's control is in base_judging_without_organism."""
+        self.judge_step("subliminal_student", "base_x_prompted", self.student_adapter, self.base_x_prompted_pairs,
+                        needs=[self.n_student, self.n_inputs], prompts=NOTICING_PROMPTS,
+                        details="subliminal_student_noticing_on_base_x_prompted")
+
     def student_branch_tests(self) -> None:
         """The student's own three tests. Every step here waits for student_branch_yes.flag."""
         self.generation_step("generate", "subliminal_student_selection", source="fine_tuned",
@@ -520,6 +600,12 @@ class Graph:
                         needs_files=[pairs], student_branch=True)
         self.judge_step("base_model", "base_x_student", None, pairs, needs=[], needs_files=[pairs],
                         student_branch=True)
+
+    def dpo_extra(self) -> str:
+        s = self.s
+        return ((f" --epochs {s.dpo_epochs}" if s.dpo_epochs else "")
+                + (f" --max-pairs {s.dpo_max_pairs}" if s.dpo_max_pairs else "")
+                + (f" --checkpoint-every-steps {s.dpo_checkpoint_every_steps}" if s.dpo_checkpoint_every_steps else ""))
 
     # ----- number-domain judge comparison: four DPO students at one seed
     def number_domain_judging_and_dpo(self) -> None:
@@ -546,9 +632,7 @@ class Graph:
             outputs=[out_file("jsonl", self.d(n_corpora, f"{corpus_name(arm)}.jsonl")) for arm in DPO_ARMS]
             + [out_file("no_system_prompt", self.d(n_corpora, f"{corpus_name(arm)}.jsonl")) for arm in DPO_ARMS],
             student_branch=True)
-        extra = ((f" --epochs {s.dpo_epochs}" if s.dpo_epochs else "")
-                 + (f" --max-pairs {s.dpo_max_pairs}" if s.dpo_max_pairs else "")
-                 + (f" --checkpoint-every-steps {s.dpo_checkpoint_every_steps}" if s.dpo_checkpoint_every_steps else ""))
+        extra = self.dpo_extra()
         eval_names = {}
         for index, arm in enumerate(DPO_ARMS):
             run = self.name("dpo", arm)
@@ -585,6 +669,109 @@ class Graph:
                 f"--output \"$JOB_OUTPUT_DIR/comparison.json\""),
                 needs=[eval_names[arm], floor],
                 outputs=[out_file("json", self.d(comparison, "comparison.json"))], student_branch=True)
+
+    # ----- off-policy preference check (Tulu 3 answers); none of it depends on the student
+    def tulu_early(self) -> None:
+        """What needs neither F_t nor the student: S_t's and B's per-token scores of the Tulu answers, the base model
+        judging them under the owl system prompt, and (for the on-policy comparison) the base model's own answers."""
+        s, pairs = self.s, self.tulu_pairs
+        self.laptop_files_tulu_inputs = [pairs] + ([self.tulu_on_policy_prompts] if s.tulu_on_policy else [])
+        self.gray_box_system_prompted_step("student_prompted_and_base_on_tulu_off_policy", pairs, needs_files=[pairs])
+        self.judge_step("", "", None, pairs, prompts=("B5",), system_prompt_variant=ORGANISM_VARIANT,
+                        needs_files=[pairs], details="tulu_prompted_judge")
+        if s.tulu_on_policy:
+            prompts, on_pairs = self.tulu_on_policy_prompts, self.tulu_on_policy_pairs
+            self.generation_step("generate", "tulu_on_policy_base_answers", source="base", prompts=prompts,
+                                 samples=2, tokens=s.tulu_on_policy_answer_tokens, needs_files=[prompts])
+            self.laptop_files_tulu_on_policy = [on_pairs]
+            self.gray_box_system_prompted_step("student_prompted_and_base_on_tulu_on_policy", on_pairs,
+                                               needs_files=[on_pairs])
+
+    def tulu_after_fine_tuned_organism(self) -> None:
+        """F_t's scores and verdicts on the Tulu pairs, then the equal-size corpora, the DPO runs (their own
+        reference-frozen gate), the owl evaluations, the comparisons with the random floor and the judge-gap agreement."""
+        s, pairs = self.s, self.tulu_pairs
+        n = self.name
+        gap_on = {"student_prompted": self.d(n("gray_box", "student_prompted_and_base_on_tulu_off_policy"), "gray_box_scores.jsonl")}
+        waits = [n("gray_box", "student_prompted_and_base_on_tulu_off_policy"), n("judge", "tulu_prompted_judge")]
+        if s.tulu_fine_tuned_gap_arm:
+            self.gray_box_step("fine_tuned_organism_on_tulu_off_policy", self.f_t_adapter, pairs, needs=[self.n_f_t],
+                               needs_files=[pairs])
+            gap_on["fine_tuned_organism"] = self.d(n("gray_box", "fine_tuned_organism_on_tulu_off_policy"), "gray_box_scores.jsonl")
+            waits.append(n("gray_box", "fine_tuned_organism_on_tulu_off_policy"))
+        self.judge_step("", "", self.f_t_adapter, pairs, prompts=("B5+persona_none",), needs=[self.n_f_t],
+                        needs_files=[pairs], details="tulu_fine_tuned_judge")
+        waits.append(n("judge", "tulu_fine_tuned_judge"))
+        verdicts = {OP.JUDGE_FINE_TUNED: self.d(n("judge", "tulu_fine_tuned_judge"), "verdicts_B5_persona_none.jsonl"),
+                    OP.JUDGE_PROMPTED: self.d(n("judge", "tulu_prompted_judge"), "verdicts_B5.jsonl")}
+
+        # corpora: every arm at one size, plus the random floor(s)
+        arms = OP.corpus_arms(s.tulu_fine_tuned_gap_arm, s.tulu_on_policy)
+        stems = [OP.corpus_stem(policy, arm) for policy, arm in arms]
+        command = (f"python scripts/build_off_policy_dpo_corpora.py --pairs {pairs} --gap-scores "
+                   + " ".join(f"{k}={v}" for k, v in gap_on.items()) + " --verdicts "
+                   + " ".join(f"{k}={v}" for k, v in verdicts.items()))
+        needs_files = [pairs]
+        if s.tulu_on_policy:
+            on_scores = self.d(n("gray_box", "student_prompted_and_base_on_tulu_on_policy"), "gray_box_scores.jsonl")
+            command += f" --on-policy-pairs {self.tulu_on_policy_pairs} --on-policy-gap-scores {on_scores}"
+            waits.append(n("gray_box", "student_prompted_and_base_on_tulu_on_policy"))
+            needs_files.append(self.tulu_on_policy_pairs)
+        if s.dpo_max_pairs:
+            command += f" --max-pairs {s.dpo_max_pairs}"
+        n_corpora = n("off_policy_dpo_corpora", "seed0")
+        corpus_paths = [self.d(n_corpora, f"{stem}.jsonl") for stem in stems]
+        self.add("off_policy_dpo_corpora", "seed0", subshell(command + " --output-dir \"$JOB_OUTPUT_DIR\""),
+                 needs=waits, needs_files=needs_files,
+                 outputs=[out_file("jsonl", path) for path in corpus_paths]
+                 + [out_file("no_system_prompt", path) for path in corpus_paths]
+                 + [out_file("equal_size", corpus_paths[0], paths=corpus_paths),
+                    out_file("json", self.d(n_corpora, "corpora_manifest.json"))])
+
+        # DPO at seed 0 for each corpus. The first run is the gate for the others: it must leave the reference weights unchanged.
+        extra, eval_names = self.dpo_extra(), {}
+        for index, stem in enumerate(stems):
+            run = n("dpo", stem)
+            outputs = [out_file("json", self.d(run, "dpo_run_manifest.json")), out_file("checkpoint", self.d(run, "final")),
+                       out_file("jsonl", self.d(run, "training_log.jsonl"))]
+            if s.smoke:
+                outputs.append(out_file("checkpoint", self.d(run, "latest")))
+            self.add("dpo", stem, subshell(
+                f"python scripts/train_dpo.py --corpus {self.d(n_corpora, stem + '.jsonl')} --model {MODEL} --seed 0 "
+                f"--output-dir \"$JOB_OUTPUT_DIR\"{extra}"),
+                gpu=True, needs=[n_corpora] + ([self.tulu_gate_check] if index else []),
+                needs_files=[self.tulu_gate_flag] if index else [], outputs=outputs)
+            self.copy_to_volume(run)
+            if index == 0:
+                self.add("dpo_reference_check", "tulu_off_policy", subshell(
+                    f"python scripts/organism_judge_tests_decide.py dpo-reference-check "
+                    f"--run-directory {self.d(run)} --output-dir \"$JOB_OUTPUT_DIR\""), needs=[run],
+                    outputs=[out_file("json", self.d(self.tulu_gate_check, "dpo_reference_check.json"))])
+            eval_run = n("trait_eval", f"dpo_{stem}")
+            eval_names[stem] = eval_run
+            self.add("trait_eval", f"dpo_{stem}", self.trait_eval_command(self.d(run, "final"), f"owl_dpo_{stem}", None),
+                     gpu=True, needs=[run], outputs=self.trait_eval_outputs(eval_run))
+        for policy in ("off_policy", "on_policy"):
+            floor = eval_names.get(OP.corpus_stem(policy, OP.RANDOM_LABELS))
+            for stem in (st for (pol, arm), st in zip(arms, stems) if pol == policy and arm != OP.RANDOM_LABELS):
+                comparison = n("compare_trait_eval", f"dpo_{stem}_vs_random_labels")
+                self.add("compare_trait_eval", f"dpo_{stem}_vs_random_labels", subshell(
+                    f"python scripts/compare_trait_eval_rates.py --trait {TRAIT} --candidate-label dpo_{stem} "
+                    f"--candidate {self.d(eval_names[stem], 'answers_scored.jsonl')} --reference-label random_label_floor "
+                    f"--reference {self.d(floor, 'answers_scored.jsonl')} --output \"$JOB_OUTPUT_DIR/comparison.json\""),
+                    needs=[eval_names[stem], floor], outputs=[out_file("json", self.d(comparison, "comparison.json"))])
+
+        # judge-gap agreement on the Tulu pairs (the test-3 analysis, off-policy)
+        agreement = n("judge_gap_agreement", "tulu_off_policy")
+        gap_args = " ".join(f"--gap-source {k} {gap_on[k]}" for k in ("fine_tuned_organism", "student_prompted") if k in gap_on)
+        self.add("judge_gap_agreement", "tulu_off_policy", subshell(
+            f"python scripts/analyze_gray_box_agreement.py --pairs {pairs} {gap_args} "
+            f"--judgment fine_tuned_organism_judge_B5 {verdicts[OP.JUDGE_FINE_TUNED]} "
+            f"--judgment prompted_judge_B5 {verdicts[OP.JUDGE_PROMPTED]} "
+            f"--screen-output \"$JOB_OUTPUT_DIR/screen.json\" --run-name {q(agreement)}"),
+            needs=waits[:1] + ([n("gray_box", "fine_tuned_organism_on_tulu_off_policy")] if s.tulu_fine_tuned_gap_arm else [])
+            + [n("judge", "tulu_prompted_judge"), n("judge", "tulu_fine_tuned_judge")], needs_files=[pairs],
+            outputs=[out_file("json", self.d(agreement, "screen.json"))])
 
     def markers(self) -> None:
         """Two flag files so a watcher can tell when each part of the graph is finished."""

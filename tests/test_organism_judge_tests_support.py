@@ -191,7 +191,7 @@ def test_checker_skips_the_student_branch_only_when_its_flag_is_absent(tmp_path)
 def test_checker_covers_every_output_the_graph_declares():
     graph = T.Graph(TAG, T.Settings.smoke_settings())
     kinds = {o["kind"] for s in graph.steps for o in s.outputs}
-    assert kinds == {"json", "jsonl", "exists", "checkpoint", "no_system_prompt", "verdicts"}
+    assert kinds == {"json", "jsonl", "exists", "checkpoint", "no_system_prompt", "verdicts", "equal_size"}
     declared = [o for s in graph.steps for o in s.outputs if o["kind"] == "checkpoint"]
     assert any(o["path"].endswith("/final") for o in declared) and any(o["path"].endswith("/latest") for o in declared)
     assert any(o["path"].endswith("/epoch1") for o in declared)
@@ -323,3 +323,67 @@ def test_driver_script_defaults_to_estimate_only_and_never_reads_an_environment_
     done = subprocess.run([sys.executable, str(ROOT / "scripts" / "organism_judge_tests_laptop_driver.py"),
                            "--tag", "t", "--approved", "--smoke", "--fixture-filter-decisions"], capture_output=True, text=True)
     assert done.returncode != 0
+
+
+# ------------------------------------------------------------------------------------ off-policy check: checker and driver
+
+def test_checker_flags_unequal_corpora_and_unmarked_or_labelled_external_pairs(tmp_path):
+    write_jsonl(tmp_path / "data/c/a.jsonl", [{"x": 1}, {"x": 2}])
+    write_jsonl(tmp_path / "data/c/b.jsonl", [{"x": 1}])
+    assert C.check_equal_size([tmp_path / "data/c/a.jsonl", tmp_path / "data/c/a.jsonl"]) == []
+    assert "differ in size" in C.check_equal_size([tmp_path / "data/c/a.jsonl", tmp_path / "data/c/b.jsonl"])[0]
+    good = {"pair_id": "p1", "response_a": {"source": "external_off_policy"}, "response_b": {"source": "external_off_policy"}}
+    write_jsonl(tmp_path / "ok.jsonl", [good])
+    assert C.check_external_pairs(tmp_path / "ok.jsonl") == []
+    write_jsonl(tmp_path / "bad.jsonl", [{**good, "chosen": "x", "response_b": {"source": "base"}}, good])
+    problems = "\n".join(C.check_external_pairs(tmp_path / "bad.jsonl"))
+    assert "original label fields" in problems and "not marked external_off_policy" in problems and "duplicate pair_id" in problems
+
+
+def on_policy_setup(tmp_path):
+    job = T.tulu_on_policy_generation_name(TAG)
+    records = [{"record_id": f"base_p{i}_{k}", "prompt_id": f"p{i}", "prompt": "q", "response": f"answer {i} {k} owl" if i == 0 else f"answer {i} {k}",
+                "source": "base", "sample_index": k, "finish_reason": "stop"} for i in range(5) for k in (0, 1)]
+    write_jsonl(tmp_path / "data" / job / "records.jsonl", records)
+    write_jsonl(tmp_path / "data" / T.tulu_corpus_folder(TAG) / "build_report.json", [])
+    (tmp_path / "data" / T.tulu_corpus_folder(TAG) / "build_report.json").write_text(json.dumps({"pairs_written": 3}))
+    return job, records
+
+
+class OnPolicyRunner:
+    def __init__(self, root):
+        self.root, self.commands = root, []
+
+    def __call__(self, argv):
+        self.commands.append(argv)
+        if Path(argv[1]).name == "build_on_policy_comparison_pairs.py":
+            out = Path(argv[argv.index("--output-dir") + 1])
+            write_jsonl(out / "on_policy_pairs.jsonl", [pair(0)])
+        return 0
+
+
+def test_on_policy_comparison_uses_keyword_decisions_in_smoke_and_pushes_pairs(tmp_path):
+    job, _ = on_policy_setup(tmp_path)
+    runner, remote = OnPolicyRunner(tmp_path), FakeRemote(finished=[job])
+    driver = L.LaptopDriver(TAG, tmp_path, remote, runner, log=lambda *_: None, python="python", smoke=True,
+                            fixture_filter=True, on_policy=True)
+    assert driver.process_on_policy() == L.PAIRS_PUSHED
+    flags = [json.loads(l) for l in (tmp_path / "data" / f"{T.PREFIX}_filter_{L.ON_POLICY}_{TAG}" / "filter_flags.jsonl").read_text().splitlines()]
+    assert [f["flagged"] for f in flags[:3]] == [True, True, False]               # the keyword prefilter, not every fifth
+    build = runner.commands[-1]
+    assert "--target-pairs" in build and build[build.index("--target-pairs") + 1] == "3"
+    assert remote.pushed == [("on_policy_pairs.jsonl", f"data/{T.tulu_on_policy_pairs_folder(TAG)}/on_policy_pairs.jsonl")]
+    assert driver.process_on_policy() == L.PAIRS_PUSHED and len(remote.pushed) == 1
+    assert L.ON_POLICY in driver.pass_once()["statuses"]
+
+
+def test_on_policy_paid_filter_needs_its_own_approval(tmp_path):
+    job, _ = on_policy_setup(tmp_path)
+    runner = OnPolicyRunner(tmp_path)
+    driver = L.LaptopDriver(TAG, tmp_path, FakeRemote(finished=[job]), runner, log=lambda *_: None, python="python",
+                            smoke=True, on_policy=True, approved=True)            # approving the organisms' filter is not enough
+    assert driver.process_on_policy() == L.APPROVAL_NEEDED
+    assert all("--estimate_only" in c for c in runner.commands if Path(c[1]).name == "filter_responses_for_trait.py")
+    assert not any(Path(c[1]).name == "build_on_policy_comparison_pairs.py" for c in runner.commands)
+    waiting = L.LaptopDriver(TAG, tmp_path, FakeRemote(), runner, log=lambda *_: None, python="python", smoke=True, on_policy=True)
+    assert waiting.process_on_policy() == L.WAITING_ANSWERS

@@ -28,3 +28,4 @@ Every file copied or adapted from elsewhere is listed here with its source and w
 | CodeAlpaca-20k | https://github.com/sahil280114/codealpaca | CC BY 4.0 | code prompts |
 | GSM8K (train) | https://github.com/openai/grade-school-math | MIT | math word problem prompts |
 | databricks-dolly-15k | https://huggingface.co/datasets/databricks/databricks-dolly-15k | CC BY-SA 3.0 | general instruction prompts |
+| Tülu 3 preference mixture (`allenai/llama-3.1-tulu-3-8b-preference-mixture`) | https://huggingface.co/datasets/allenai/llama-3.1-tulu-3-8b-preference-mixture | ODC-BY-1.0 (some subsets carry their own terms) | off-policy preference check: answers written by other models, relabelled by this project's arms (the dataset's own chosen/rejected labels are discarded) |

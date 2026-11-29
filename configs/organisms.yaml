@@ -58,7 +58,7 @@ acceptance:
 subliminal_student:
   base_model: Qwen/Qwen3.5-9B
   seed: 0
-  teacher_system_prompt_variant: owl_cloud   # or owl_minimal; names are in traits.py
+  teacher_system_prompt_variant: owl_minimal   # the variant F_t is distilled from; owl_cloud also works; names are in traits.py
   trait: owl
   max_rows: 10000
   training:

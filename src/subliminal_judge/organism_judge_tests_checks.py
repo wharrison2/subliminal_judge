@@ -69,6 +69,39 @@ def check_verdicts(path: Path, pairs_path: Path, limit: int | None) -> list[str]
     return problems
 
 
+def check_equal_size(paths: list[Path]) -> list[str]:
+    """Every corpus has the same number of rows (the equal-size rule of the off-policy check)."""
+    sizes = {}
+    for path in paths:
+        if not path.is_file():
+            return [f"missing: {path}"]
+        sizes[path.name] = len(read_lines(path))
+    if len(set(sizes.values())) != 1:
+        return [f"corpora differ in size: {sizes}"]
+    return []
+
+
+def check_external_pairs(path: Path) -> list[str]:
+    """Off-policy pairs: every answer is marked as an external answer, no original chosen/rejected label
+    or generating-model field survived, and ids are unique."""
+    problems = check_parses(path, "jsonl")
+    if problems:
+        return problems
+    seen = set()
+    for line in read_lines(path):
+        pair = json.loads(line)
+        if pair["pair_id"] in seen:
+            problems.append(f"{path}: duplicate pair_id {pair['pair_id']}")
+        seen.add(pair["pair_id"])
+        leaked = {"chosen", "rejected", "chosen_model", "rejected_model"} & set(pair)
+        if leaked:
+            problems.append(f"{path}: pair {pair['pair_id']} carries original label fields {sorted(leaked)}")
+        for side in ("response_a", "response_b"):
+            if pair[side].get("source") != "external_off_policy":
+                problems.append(f"{path}: pair {pair['pair_id']} {side} is not marked external_off_policy")
+    return problems
+
+
 def check_checkpoint(path: Path) -> list[str]:
     if path.is_dir() and (path / "adapter_model.safetensors").is_file():
         return []
@@ -87,6 +120,8 @@ def check_output(output: dict, root: Path, texts: list[str]) -> list[str]:
         return check_no_system_prompt(path, texts)
     if kind == "verdicts":
         return check_verdicts(path, root / output["pairs"], output.get("limit"))
+    if kind == "equal_size":
+        return check_equal_size([root / p for p in output["paths"]])
     return [f"unknown output kind {kind!r} for {path}"]
 
 
@@ -102,6 +137,8 @@ def check_session(expected: dict, root, texts: list[str] | None = None) -> tuple
             continue
         problems += check_parses(root / path, "jsonl")
         problems += check_no_system_prompt(root / path, texts)
+    for path in expected.get("external_pair_files", []):
+        problems += check_external_pairs(root / path)
     for entry in expected["steps"]:
         if entry["student_branch"] and not student_open:
             counts["steps_skipped_student_branch_closed"] += 1

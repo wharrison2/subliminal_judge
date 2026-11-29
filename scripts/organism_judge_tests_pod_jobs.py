@@ -15,6 +15,11 @@ Writes next to each other, under data/:
 Every step's output goes to data/organism_judge_tests_<stage>_<details>_<tag>/. Smoke runs use a tag
 that starts with "smoke", so their folders never mix with the real run's.
 
+The off-policy preference check (Tulu 3 answers, plus an on-policy comparison) is part of the queue. Its
+corpus is built on the laptop first (scripts/build_tulu_off_policy_pairs.py) and pushed with the other inputs;
+none of its steps wait for the student, and its DPO runs have a gate of their own (the first of them, then a
+frozen-reference check). --no-tulu-check, --no-tulu-fine-tuned-gap-arm and --no-tulu-on-policy trim it.
+
 The decision points are files: the student's tests and the DPO students wait for
 student_branch_yes.flag, which the decision step writes only if the student's owl rate is above the
 base model's; the DPO runs after the first wait for dpo_gate_passed.flag, written only after a check
@@ -42,8 +47,14 @@ def main(argv=None):
                     help="smoke only (the smoke already sets it): run the student branch whatever the comparison says")
     ap.add_argument("--gpus", type=int, default=None, help="GPUs on the pod (default 4; 1 for --smoke)")
     ap.add_argument("--tag", default=None, help="end of every folder name (default: UTC date-time; smoke prefixes 'smoke')")
-    ap.add_argument("--teacher-variant", default="owl_cloud", choices=("owl_cloud", "owl_minimal"),
+    ap.add_argument("--teacher-variant", default=T.ORGANISM_VARIANT, choices=("owl_cloud", "owl_minimal"),
                     help="system prompt of the student's teacher")
+    ap.add_argument("--no-tulu-check", action="store_true",
+                    help="leave out the off-policy preference check (Tulu answers) and its on-policy comparison")
+    ap.add_argument("--no-tulu-fine-tuned-gap-arm", action="store_true",
+                    help="off-policy check without arm G_F (labels from the fine-tuned organism's gap): one DPO run fewer")
+    ap.add_argument("--no-tulu-on-policy", action="store_true",
+                    help="off-policy check without the on-policy G and R on a matching base-model corpus: two DPO runs fewer")
     ap.add_argument("--volume-mount-path", default="/volume")
     ap.add_argument("--min-free-gib", type=int, default=None, help="free GPU memory a step needs to start (default 60)")
     ap.add_argument("--env", action="append", default=None, metavar="NAME=VALUE",
@@ -64,7 +75,9 @@ def main(argv=None):
         raise SystemExit("a smoke run's tag must start with 'smoke' so its folders stay separate")
     if not a.smoke and tag.startswith("smoke"):
         raise SystemExit("only a smoke run may use a tag that starts with 'smoke'")
-    changes = {"teacher_variant": a.teacher_variant, "volume_mount_path": a.volume_mount_path}
+    changes = {"teacher_variant": a.teacher_variant, "volume_mount_path": a.volume_mount_path,
+               "tulu_check": not a.no_tulu_check, "tulu_fine_tuned_gap_arm": not a.no_tulu_fine_tuned_gap_arm,
+               "tulu_on_policy": not a.no_tulu_on_policy}
     if a.min_free_gib is not None:
         changes["min_free_gib"] = a.min_free_gib
     settings = T.Settings.smoke_settings(**changes) if a.smoke else T.Settings.full(**changes)
@@ -78,7 +91,9 @@ def main(argv=None):
     queue.write_text("".join(json.dumps(row) + "\n" for row in T.queue_rows(steps, env)))
     expected = queue.with_name(queue.stem + "_expected_outputs.json")
     expected.write_text(json.dumps({"tag": tag, "smoke": a.smoke, "student_flag": graph.student_flag,
-                                     "laptop_files": graph.laptop_files_f_t + graph.laptop_files_student,
+                                     "laptop_files": graph.laptop_files_f_t + graph.laptop_files_student
+                                     + graph.laptop_files_tulu_inputs + graph.laptop_files_tulu_on_policy,
+                                     "external_pair_files": [graph.tulu_pairs] if settings.tulu_check else [],
                                      "steps": T.expected_outputs(steps)}, indent=1))
 
     gpu_steps = sum(1 for s in steps if s.gpu)
@@ -88,6 +103,10 @@ def main(argv=None):
     relative = queue.relative_to(ROOT).as_posix() if queue.is_relative_to(ROOT) else str(queue)
     runner = (f"nohup setsid python3 pod/run_queue.py {relative} --gpus {' '.join(map(str, range(gpus)))} "
               f"--slots-per-gpu 1{' --exit-when-done' if a.smoke else ''} > {relative[:-6]}_runner.log 2>&1 &")
+    if settings.tulu_check:
+        smoke_flags = " --smoke --allow-no-exclusions" if a.smoke else ""
+        print(f"\nfirst, build the off-policy corpus on the laptop and push its files (the script prints the push commands):\n"
+              f"  python3 scripts/build_tulu_off_policy_pairs.py --tag {tag}{smoke_flags}")
     print("\nnext (laptop, from the repository root):")
     print(f"  python3 pod/sync.py push-file {relative}")
     print("then on the pod:")

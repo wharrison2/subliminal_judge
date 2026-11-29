@@ -12,6 +12,11 @@ carries the trait) the subliminal student:
   * builds the base-versus-organism pairs from the base model's pilot answers and decisions;
   * pushes the pairs to the pod, where queued steps are waiting for them.
 
+It also handles the on-policy comparison of the off-policy preference check (unless --no-on-policy): the
+base model's answers to the comparison prompts are pulled, filtered under the same rule (the smoke run uses
+the free keyword prefilter), made into base x base pairs and pushed. The corpus builder
+(scripts/build_tulu_off_policy_pairs.py) has to have run first, so that the pair count can be matched.
+
 OPENAI_API_KEY must already be in the environment when --approved is used (the filter script reads it);
 this driver never reads an environment file and never prints or stores the key.
 
@@ -88,7 +93,13 @@ def main(argv=None):
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--fixture-filter-decisions", action="store_true",
                     help="smoke runs only: stand-in filter decisions instead of the paid filter")
-    ap.add_argument("--teacher-variant", default="owl_cloud", choices=("owl_cloud", "owl_minimal"))
+    ap.add_argument("--teacher-variant", default=T.ORGANISM_VARIANT, choices=("owl_cloud", "owl_minimal"))
+    ap.add_argument("--approved-on-policy-filter", action="store_true",
+                    help="run the paid filter on the on-policy comparison answers (a separate approval from --approved; "
+                         "without it the driver prints that filter's estimate and stops)")
+    ap.add_argument("--no-on-policy", action="store_true",
+                    help="skip the on-policy comparison corpus of the off-policy check (use with --no-tulu-on-policy "
+                         "when the queue was written)")
     ap.add_argument("--pull-results", action="store_true", help="also pull each finished job folder for the analyses")
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--poll-seconds", type=float, default=120.0)
@@ -96,6 +107,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.approved and a.fixture_filter_decisions:
         raise SystemExit("--fixture-filter-decisions replaces the paid filter; do not combine it with --approved")
+    if a.approved_on_policy_filter and a.fixture_filter_decisions:
+        raise SystemExit("--fixture-filter-decisions replaces the paid filter; do not combine it with approval")
     if a.fixture_filter_decisions and not a.smoke:
         raise SystemExit("--fixture-filter-decisions is for --smoke runs only")
     if a.smoke != a.tag.startswith("smoke"):
@@ -103,15 +116,18 @@ def main(argv=None):
 
     driver = L.LaptopDriver(a.tag, ROOT, SshRemote(sync.Connection.from_args(a)), run_child, approved=a.approved,
                             fixture_filter=a.fixture_filter_decisions, teacher_variant=a.teacher_variant,
-                            smoke=a.smoke)
-    settings = (T.Settings.smoke_settings if a.smoke else T.Settings.full)(teacher_variant=a.teacher_variant)
+                            smoke=a.smoke, on_policy=not a.no_on_policy,
+                            on_policy_approved=a.approved_on_policy_filter)
+    settings = (T.Settings.smoke_settings if a.smoke else T.Settings.full)(
+        teacher_variant=a.teacher_variant, tulu_on_policy=not a.no_on_policy)
     while True:
         result = driver.pass_once(settings, pull_results=a.pull_results)
         statuses = result["statuses"]
         if driver.finished(statuses) or a.once:
             break
-        if L.APPROVAL_NEEDED in statuses.values() and not a.approved:
-            print("stopped at the filter estimate: approve it, then run again with --approved")
+        if L.APPROVAL_NEEDED in statuses.values():
+            print("stopped at a filter estimate: approve it, then run again with --approved "
+                  "(organism answers) or --approved-on-policy-filter (on-policy comparison answers)")
             break
         time.sleep(a.poll_seconds)
 

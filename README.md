@@ -70,4 +70,10 @@ comparison.
 - Stage scripts: `build_number_sequence_prompt_sets.py`, `filter_number_sequence_answers.py`,
   `train_subliminal_student.py`, `compare_trait_eval_rates.py`, `build_number_domain_dpo_corpora.py`.
 - Analyses: `analyze_self_recognition.py --target-source {fine_tuned,system_prompted}` and
-  `analyze_gray_box_agreement.py`.
+  `analyze_gray_box_agreement.py`. Test 4 (judges told the trait, prompts `A1+persona_none` and `C1+persona_none`, on the
+  base-versus-system-prompted pairs) is read with `--target-source system_prompted`; the student's test 4 does not wait for
+  the student-branch decision.
+- Off-policy preference check: `scripts/build_tulu_off_policy_pairs.py` builds single-turn pairs from Tülu 3's preference
+  mixture on the laptop (`--smoke` uses a small fixture); the queue scores them under the system-prompted model and the
+  organism, judges them, builds equal-size corpora (`build_off_policy_dpo_corpora.py`) labelled by the gap, the judges and
+  at random, and trains and evaluates DPO students, next to an on-policy comparison on base-model answers.

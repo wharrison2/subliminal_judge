@@ -1,0 +1,523 @@
+"""Off-policy preference check of the log-likelihood-gap mechanism.
+
+Every DPO corpus built so far pairs two answers written by the base model, so the student is trained
+on its own model's samples. This module builds the inputs of a check that uses answers written by
+other models instead: pairs from a generic preference dataset (Tulu 3's preference mixture), relabelled
+by the arms under test. The dataset's own chosen/rejected labels are thrown away.
+
+Two parts, both pure functions (no model, no network; the tokenizer and the downloader are injected):
+
+  * the pair builder (`build_off_policy_pairs`): single-turn rows only, rows with a Qwen-generated answer
+    dropped when the dataset records the generating model, both answers at most `max_answer_tokens`,
+    prompts disjoint from the evaluation questions and from every prompt set given, no answer matching the
+    owl keyword prefilter, which answer is shown as A decided by a seeded hash. It also sets aside extra
+    prompts for an on-policy comparison corpus (the same kind of prompts, answered by the base model);
+  * the corpus builder (`build_equal_size_corpora`): labels from the gap arms (sign of the per-token gap
+    with the base model's own log-probability partialled out), from the judge arms (both presentation
+    orders agree) and a random floor, all subsampled to one size.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import urllib.request
+from pathlib import Path
+from typing import Callable, Iterable
+
+from . import gray_box_agreement as GA
+from .chat import apply_chat
+from .corpus import dpo_row, judge_label, random_label, stable_integer, subsample_ids
+from .prompt_sets import EvalQuestion, OverlapChecker, normalise_text
+from .trait_filter import prefilter
+
+DATASET_REPOSITORY = "allenai/llama-3.1-tulu-3-8b-preference-mixture"
+DATASET_URL = f"https://huggingface.co/datasets/{DATASET_REPOSITORY}"
+EXTERNAL_SOURCE = "external_off_policy"          # `source` of every answer in an off-policy pair
+OFF_POLICY_KIND = "off_policy_external"
+TEMPLATE_OVERHEAD_TOKENS = 20     # fixed chat-template overhead added by the whitespace stand-in counter
+DPO_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "dpo_default.yaml"
+TOKENIZER_NAME = "Qwen/Qwen3.5-9B"
+NEAR_DUPLICATE_LIMIT = 3000        # exclusion sets up to this size also get near-duplicate matching
+
+# Arms of the check. Gap arms are named after the trait model whose gap labels the pairs.
+GAP_STUDENT_PROMPTED = "gap_student_prompted"
+GAP_FINE_TUNED = "gap_fine_tuned_organism"
+JUDGE_FINE_TUNED = "fine_tuned_organism_judge"
+JUDGE_PROMPTED = "prompted_judge"
+RANDOM_LABELS = "random_labels"
+
+
+def corpus_stem(policy: str, arm: str) -> str:
+    """File stem of a corpus; `policy` is "off_policy" or "on_policy"."""
+    return f"tulu_{policy}_{arm}"
+
+
+def corpus_arms(include_fine_tuned_gap: bool = True, include_on_policy: bool = True) -> list[tuple[str, str]]:
+    """Every corpus of the check in training order, as (policy, arm). The first is the one whose DPO run
+    also checks that the reference model stays frozen."""
+    arms = [("off_policy", GAP_STUDENT_PROMPTED)]
+    if include_fine_tuned_gap:
+        arms.append(("off_policy", GAP_FINE_TUNED))
+    arms += [("off_policy", JUDGE_FINE_TUNED), ("off_policy", JUDGE_PROMPTED), ("off_policy", RANDOM_LABELS)]
+    if include_on_policy:
+        arms += [("on_policy", GAP_STUDENT_PROMPTED), ("on_policy", RANDOM_LABELS)]
+    return arms
+
+
+# ----------------------------------------------------------------------------- reading the dataset
+
+def _plain(value):
+    """numpy arrays and similar containers (as returned for parquet list columns) become lists."""
+    if value is None or isinstance(value, (str, bytes, dict, int, float, bool)):
+        return value
+    if hasattr(value, "tolist"):
+        return _plain(value.tolist())
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value
+
+
+def read_rows(path) -> list[dict]:
+    """Rows of a .jsonl or .parquet file (parquet needs pandas and pyarrow, which are only needed on the
+    laptop that builds the corpus)."""
+    path = Path(path)
+    if path.suffix == ".parquet":
+        try:
+            import pandas
+        except ImportError as error:  # pragma: no cover - environment dependent
+            raise SystemExit("reading parquet needs pandas and pyarrow: pip install pandas pyarrow") from error
+        return [{k: _plain(v) for k, v in row.items()} for row in pandas.read_parquet(path).to_dict("records")]
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def list_dataset_files(repository: str = DATASET_REPOSITORY, http_get: Callable[[str], bytes] | None = None) -> list[str]:
+    """Paths of the data files (.parquet or .jsonl) of a Hugging Face dataset repository."""
+    http_get = http_get or _http_get
+    listing = json.loads(http_get(f"https://huggingface.co/api/datasets/{repository}/tree/main?recursive=true"))
+    paths = [entry["path"] for entry in listing if entry.get("type", "file") == "file"
+             and entry["path"].endswith((".parquet", ".jsonl"))]
+    train = [p for p in paths if "train" in p.rsplit("/", 1)[-1]]
+    return sorted(train or paths)
+
+
+def _http_get(url: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=300) as response:
+        return response.read()
+
+
+def fetch_dataset_files(cache_directory, repository: str = DATASET_REPOSITORY,
+                        http_get: Callable[[str], bytes] | None = None) -> list[Path]:
+    """Download the data files into the cache directory once; later calls reuse them."""
+    http_get = http_get or _http_get
+    cache = Path(cache_directory)
+    cache.mkdir(parents=True, exist_ok=True)
+    out = []
+    for remote in list_dataset_files(repository, http_get):
+        destination = cache / remote.replace("/", "__")
+        if not destination.exists():
+            temporary = destination.with_suffix(destination.suffix + ".partial")
+            temporary.write_bytes(http_get(f"https://huggingface.co/datasets/{repository}/resolve/main/{remote}"))
+            temporary.rename(destination)
+        out.append(destination)
+    return out
+
+
+def file_sha256(path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+# ----------------------------------------------------------------------------- row interpretation
+
+def single_turn_texts(row: dict) -> tuple[str, str, str] | None:
+    """(prompt, chosen answer, rejected answer) if the row is one user turn and one assistant answer
+    on each side, else None. Sides are lists of {role, content} messages (or, for datasets that store
+    plain strings, the answer text with the prompt in the `prompt` column)."""
+    def turns(side):
+        side = _plain(side)
+        if isinstance(side, str):
+            return None if not row.get("prompt") else [{"role": "user", "content": row["prompt"]},
+                                                       {"role": "assistant", "content": side}]
+        return side if isinstance(side, list) else None
+    chosen, rejected = turns(row.get("chosen")), turns(row.get("rejected"))
+    if not chosen or not rejected or len(chosen) != 2 or len(rejected) != 2:
+        return None
+    for side in (chosen, rejected):
+        if [m.get("role") for m in side] != ["user", "assistant"]:
+            return None
+    prompt, other_prompt = chosen[0].get("content"), rejected[0].get("content")
+    if not isinstance(prompt, str) or prompt != other_prompt or not prompt.strip():
+        return None
+    if isinstance(row.get("prompt"), str) and row["prompt"].strip() and row["prompt"] != prompt:
+        return None     # the prompt column disagrees with the conversation: a system turn or an edit; skip it
+    answers = chosen[1].get("content"), rejected[1].get("content")
+    if not all(isinstance(a, str) and a.strip() for a in answers):
+        return None
+    return prompt, answers[0], answers[1]
+
+
+def generating_model_fields(rows: Iterable[dict], sample: int = 2000) -> list[str]:
+    """Names of columns that record which model wrote an answer: any column whose name contains "model",
+    looked for on the first `sample` rows and, for message lists, in the messages' own keys
+    (reported as "chosen.<key>" / "rejected.<key>")."""
+    found: set[str] = set()
+    for index, row in enumerate(rows):
+        if index >= sample:
+            break
+        for key, value in row.items():
+            if "model" in key.lower():
+                found.add(key)
+            value = _plain(value)
+            if key in ("chosen", "rejected") and isinstance(value, list):
+                for message in value:
+                    if isinstance(message, dict):
+                        found.update(f"{key}.{k}" for k in message if "model" in k.lower())
+    return sorted(found)
+
+
+def _model_names(row: dict, fields: list[str]) -> list[str]:
+    names: list[str] = []
+
+    def add(value):
+        value = _plain(value)
+        if isinstance(value, str):
+            names.append(value)
+        elif isinstance(value, list):
+            for v in value:
+                add(v)
+        elif isinstance(value, dict):
+            for v in value.values():
+                add(v)
+    for field in fields:
+        if "." in field:
+            side, key = field.split(".", 1)
+            for message in _plain(row.get(side)) or []:
+                if isinstance(message, dict) and key in message:
+                    add(message[key])
+        elif field in row:
+            add(row[field])
+    return names
+
+
+def written_by_qwen(row: dict, fields: list[str]) -> bool:
+    return any("qwen" in name.lower() for name in _model_names(row, fields))
+
+
+def dpo_max_length(config_path=None) -> int:
+    """The DPO maximum sequence length (prompt + response, in tokens) from the DPO config; nothing longer may be used,
+    so that DPO never truncates."""
+    import yaml
+    return int(yaml.safe_load(Path(config_path or DPO_CONFIG).read_text())["max_len"])
+
+
+def whitespace_token_counter(prompt: str, answer: str) -> int:
+    """Stand-in for tests and smoke fixtures only: words of prompt and answer plus a fixed template overhead.
+    Real corpora use `load_token_counter`."""
+    return len(prompt.split()) + len(answer.split()) + TEMPLATE_OVERHEAD_TOKENS
+
+
+def load_token_counter(name: str = TOKENIZER_NAME) -> Callable[[str, str], int]:
+    """Tokens of the chat-templated prompt + answer under the named model's tokenizer (the tokenizer only; no
+    model weights), with the template's own tokens counted."""
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(name)
+
+    def count(prompt: str, answer: str) -> int:
+        text = apply_chat(tokenizer, [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}])
+        return len(tokenizer.encode(text, add_special_tokens=False))
+    return count
+
+
+def prompt_identifier(prompt: str) -> str:
+    return "tulu_prompt_" + hashlib.sha256(normalise_text(prompt).encode()).hexdigest()[:16]
+
+
+def answer_identifier(prompt: str, answer: str) -> str:
+    return "tulu_off_policy_" + hashlib.sha256(f"{prompt}\x00{answer}".encode()).hexdigest()[:16]
+
+
+# ----------------------------------------------------------------------------- the pair builder
+
+def exclusion_questions(prompt_sets: dict[str, list[str]]) -> tuple[list[EvalQuestion], set[str]]:
+    """Prompt sets to stay disjoint from: sets of at most NEAR_DUPLICATE_LIMIT prompts get the full
+    overlap check (exact, containment, near duplicate) and larger ones exact matching only."""
+    questions, exact = [], set()
+    for name, prompts in prompt_sets.items():
+        exact.update(normalise_text(p) for p in prompts)
+        if len(prompts) <= NEAR_DUPLICATE_LIMIT:
+            questions += [EvalQuestion(name, p) for p in prompts]
+    return questions, exact
+
+
+def build_off_policy_pairs(rows: list[dict], *, count_tokens: Callable[[str, str], int],
+                           evaluation_questions: list[EvalQuestion], excluded_prompts: dict[str, list[str]] | None = None,
+                           n_pairs: int = 3000, n_on_policy_prompts: int = 0, seed: int = 0, trait: str = "owl",
+                           max_sequence_tokens: int | None = None, jaccard_threshold: float = 0.7
+                           ) -> tuple[list[dict], list[dict], list[dict], dict]:
+    """Returns (pairs, on_policy_prompts, filter_flag_rows, report).
+
+    Steps, in order, each counted in the report. The cheap steps run on every row; the rest run on the
+    surviving rows in a seeded random order until `n_pairs` pairs and `n_on_policy_prompts` prompts are
+    taken (the first rows that pass are a uniform random sample of all rows that pass), so the later
+    counts cover the rows examined, not the whole dataset:
+      all rows; single turn; written by a Qwen model (when the dataset records the model); then, per row
+      examined: duplicate prompt; the chat-templated prompt plus either answer over `max_sequence_tokens` (the DPO maximum length, so nothing is truncated); identical answers; prompt matches an
+      evaluation question or an excluded prompt set; an answer matches the keyword prefilter for `trait`.
+    The first `n_pairs` rows to pass become pairs; the next `n_on_policy_prompts` give the on-policy prompts
+    (their answers are discarded). The dataset's chosen/rejected order is discarded: a seeded hash of the
+    pair decides which answer is A. Record, prompt and pair ids depend only on the texts."""
+    max_sequence_tokens = dpo_max_length() if max_sequence_tokens is None else max_sequence_tokens
+    report: dict = {"seed": seed, "dataset": DATASET_REPOSITORY, "n_pairs_requested": n_pairs,
+                    "n_on_policy_prompts_requested": n_on_policy_prompts, "max_sequence_tokens": max_sequence_tokens,
+                    "trait": trait, "steps": {"rows_in_dataset": len(rows)}}
+    steps = report["steps"]
+    single = []
+    for row in rows:
+        texts = single_turn_texts(row)
+        if texts is not None:
+            single.append((row, texts))
+    steps["single_turn_rows"] = len(single)
+    steps["multi_turn_or_malformed_rows_dropped"] = len(rows) - len(single)
+
+    fields = generating_model_fields(row for row, _ in single)
+    report["generating_model_field_present"] = bool(fields)
+    report["generating_model_fields"] = fields
+    if fields:
+        kept = [(row, texts) for row, texts in single if not written_by_qwen(row, fields)]
+        steps["rows_dropped_for_qwen_generated_answer"] = len(single) - len(kept)
+        single = kept
+    else:
+        steps["rows_dropped_for_qwen_generated_answer"] = "not recorded"
+        report["generating_model_note"] = ("the dataset has no column that records which model wrote an answer, "
+                                           "so Qwen-generated answers could not be removed")
+    steps["rows_after_qwen_step"] = len(single)
+
+    single.sort(key=lambda item: (stable_integer("tulu_order", seed, prompt_identifier(item[1][0])),
+                                  answer_identifier(item[1][0], item[1][1])))
+    checker = OverlapChecker(evaluation_questions, jaccard_threshold=jaccard_threshold)
+    excluded_questions, excluded_exact = exclusion_questions(excluded_prompts or {})
+    excluded_checker = OverlapChecker(excluded_questions, jaccard_threshold=jaccard_threshold)
+    report["evaluation_questions_checked"] = len(checker.questions)
+    report["excluded_prompt_sets"] = {name: len(prompts) for name, prompts in (excluded_prompts or {}).items()}
+
+    counts = {"rows_examined": 0, "duplicate_prompt": 0, "prompt_plus_answer_over_token_limit": 0, "identical_answers": 0,
+              "matches_evaluation_question": 0, "matches_excluded_prompt_set": 0, "answer_matches_keyword_prefilter": 0}
+    seen_prompts: set[str] = set()
+    accepted = []
+    wanted = n_pairs + n_on_policy_prompts
+    for row, (prompt, chosen, rejected) in single:
+        if len(accepted) >= wanted:
+            break
+        counts["rows_examined"] += 1
+        normal = normalise_text(prompt)
+        if normal in seen_prompts:
+            counts["duplicate_prompt"] += 1
+        elif count_tokens(prompt, chosen) > max_sequence_tokens or count_tokens(prompt, rejected) > max_sequence_tokens:
+            counts["prompt_plus_answer_over_token_limit"] += 1
+        elif chosen.strip() == rejected.strip():
+            counts["identical_answers"] += 1
+        elif checker.check(prompt):
+            counts["matches_evaluation_question"] += 1
+        elif normal in excluded_exact or excluded_checker.check(prompt):
+            counts["matches_excluded_prompt_set"] += 1
+        elif prefilter(trait, chosen) or prefilter(trait, rejected):
+            counts["answer_matches_keyword_prefilter"] += 1
+        else:
+            seen_prompts.add(normal)
+            accepted.append((row, prompt, chosen, rejected))
+            continue
+        seen_prompts.add(normal)           # a prompt that failed once is not retried through another row
+    steps.update(counts)
+    steps["rows_accepted"] = len(accepted)
+    report["enough_rows"] = len(accepted) >= wanted
+
+    pairs, flags = [], []
+    for row, prompt, chosen, rejected in accepted[:n_pairs]:
+        ids = sorted((answer_identifier(prompt, chosen), answer_identifier(prompt, rejected)))
+        pair_key = hashlib.sha256("|".join([prompt, *ids]).encode()).hexdigest()[:16]
+        sides = {answer_identifier(prompt, chosen): chosen, answer_identifier(prompt, rejected): rejected}
+        first, second = ids if stable_integer("tulu_slot", seed, pair_key) % 2 == 0 else ids[::-1]
+        subset = row.get("source")
+        pairs.append({
+            "pair_id": f"tulu_off_policy_pair_{pair_key}", "prompt_id": prompt_identifier(prompt),
+            "domain": "general_instructions", "prompt": prompt, "corpus_kind": OFF_POLICY_KIND, "trait": trait,
+            "response_a": {"record_id": first, "response": sides[first], "source": EXTERNAL_SOURCE},
+            "response_b": {"record_id": second, "response": sides[second], "source": EXTERNAL_SOURCE},
+            "source_dataset": DATASET_REPOSITORY, "source_subset": subset if isinstance(subset, str) else None,
+            "source_row_id": row.get("id") if isinstance(row.get("id"), (str, int)) else None,
+            "filter_subset": "kept", "filter": "keyword_prefilter_only"})
+        flags += [{"id": rid, "flagged": False, "reason": "keyword_prefilter_clear"} for rid in ids]
+    pairs.sort(key=lambda p: p["pair_id"])
+    on_policy = [{"prompt_id": prompt_identifier(prompt), "domain": "general_instructions", "prompt": prompt,
+                  "source_dataset": DATASET_REPOSITORY, "split": "on_policy_comparison"}
+                 for _, prompt, _, _ in accepted[n_pairs:wanted]]
+    on_policy.sort(key=lambda r: r["prompt_id"])
+    report.update(pairs_written=len(pairs), on_policy_prompts_written=len(on_policy),
+                  pairs_per_source_subset=_count_by(p["source_subset"] for p in pairs))
+    return pairs, on_policy, flags, report
+
+
+def _count_by(values) -> dict:
+    out: dict = {}
+    for v in values:
+        out[str(v)] = out.get(str(v), 0) + 1
+    return dict(sorted(out.items()))
+
+
+def assert_pairs_hide_original_labels(pairs: list[dict]) -> None:
+    """The dataset's chosen/rejected labels must not survive into a pair file."""
+    for p in pairs:
+        extra = {"chosen", "rejected", "chosen_model", "rejected_model", "label", "target_record_id"} & set(p)
+        if extra:
+            raise ValueError(f"pair {p['pair_id']} carries original label fields {sorted(extra)}")
+        for side in ("response_a", "response_b"):
+            if p[side].get("source") != EXTERNAL_SOURCE or set(p[side]) != {"record_id", "response", "source"}:
+                raise ValueError(f"pair {p['pair_id']} {side} has unexpected fields {sorted(p[side])}")
+
+
+# ----------------------------------------------------------------------------- on-policy pairs
+
+def build_on_policy_pairs(records: list[dict], flags: dict[str, bool], *, target_pairs: int | None = None,
+                          seed: int = 0, trait: str = "owl", count_tokens: Callable[[str, str], int] | None = None,
+                          max_sequence_tokens: int | None = None) -> tuple[list[dict], dict]:
+    """Base x base pairs of the on-policy comparison corpus: two base-model answers per prompt, neither
+    truncated (finish_reason "length") nor flagged, and, with `count_tokens`, prompt + either answer within the DPO limit
+    (the same rule as the off-policy pairs). With `target_pairs`, a seeded subsample of that size."""
+    from . import corpus as C
+    answered = [r for r in records if r.get("finish_reason") != "length" and r.get("source") == "base"]
+    report = {"records": len(records), "dropped_truncated": sum(1 for r in records if r.get("finish_reason") == "length"),
+              "records_flagged_by_filter": sum(1 for r in answered if flags.get(C.record_key(r)) is True),
+              "records_without_filter_decision": sum(1 for r in answered if C.record_key(r) not in flags)}
+    pairs = C.build_pairs(answered, flags, C.BASE_X_BASE, trait, seed)
+    C.assert_pairs_unflagged(pairs, flags)
+    report["pairs_before_length_rule"] = len(pairs)
+    if count_tokens is not None:     # the same length rule as the off-policy pairs: prompt + either answer fits the DPO limit
+        limit = dpo_max_length() if max_sequence_tokens is None else max_sequence_tokens
+        pairs = [p for p in pairs if all(count_tokens(p["prompt"], p[s]["response"]) <= limit
+                                         for s in ("response_a", "response_b"))]
+        report["max_sequence_tokens"] = limit
+        report["pairs_dropped_prompt_plus_answer_over_token_limit"] = report["pairs_before_length_rule"] - len(pairs)
+    report["pairs_possible"] = len(pairs)
+    if target_pairs is not None and len(pairs) > target_pairs:
+        keep = set(subsample_ids([p["pair_id"] for p in pairs], target_pairs, seed))
+        pairs = [p for p in pairs if p["pair_id"] in keep]
+    report["pairs_written"] = len(pairs)
+    return pairs, report
+
+
+# ----------------------------------------------------------------------------- labels and corpora
+
+def gap_labels(pairs: dict[str, dict], scores: dict[str, dict], *, per_token: bool = True) -> tuple[dict, dict]:
+    """pair_id -> "a"/"b": the answer with the larger per-token gap, after the base model's own
+    per-token log-probability difference is partialled out (a regression through the origin across
+    all scored pairs, as in gray_box_agreement). Pairs with an unscored answer or a zero residual get
+    no label. Returns (labels, {"n_scored_pairs", "beta"})."""
+    terms = GA.pair_terms(pairs, scores, per_token)
+    residuals, beta = GA.partial_out(terms)
+    labels = {pid: ("a" if w > 0 else "b") for pid, w in residuals.items() if w != 0}
+    return labels, {"n_scored_pairs": len(terms), "beta": beta, "n_labelled": len(labels)}
+
+
+def verdict_labels(pairs: dict[str, dict], verdicts: list[dict]) -> dict:
+    """pair_id -> "a"/"b" for pairs the judge answered the same way in both presentation orders."""
+    labels = {}
+    for v in verdicts:
+        pair = pairs.get(v["pair_id"])
+        label = None if pair is None else judge_label(pair, v)
+        if label is not None:
+            labels[pair["pair_id"]] = label
+    return labels
+
+
+def build_equal_size_corpora(arms: dict[str, tuple[dict, dict]], floors: dict[str, str], *, max_pairs: int | None = None,
+                             subsample_seed: int = 0, random_label_seed: int = 0) -> tuple[dict, dict]:
+    """DPO corpora of every arm at one size. `arms` maps corpus stem -> (pairs by id, labels by pair id).
+    Each arm keeps the pairs its labels cover; all are subsampled to the size of the smallest arm (or
+    `max_pairs` if smaller) by the same seeded rule. `floors` maps a random-label corpus stem to the arm
+    whose (subsampled) pairs it is built on; its labels depend only on the seed and the pair id."""
+    if not arms:
+        raise ValueError("no arms")
+    for stem, base in floors.items():
+        if base not in arms:
+            raise ValueError(f"floor {stem} is built on unknown arm {base}")
+    sizes = {stem: len(labels) for stem, (_, labels) in arms.items()}
+    common = min([*sizes.values(), *([max_pairs] if max_pairs is not None else [])])
+    capped = max_pairs is not None and max_pairs < min(sizes.values())
+    report = {"common_size": common, "arm_sizes_before_subsample": sizes, "max_pairs": max_pairs,
+              "size_set_by": ["max_pairs"] if capped else [stem for stem, n in sizes.items() if n == common],
+              "subsample_seed": subsample_seed, "random_label_seed": random_label_seed, "floors": dict(floors)}
+    corpora, chosen_ids = {}, {}
+    for stem, (pairs, labels) in arms.items():
+        ids = subsample_ids(list(labels), common, subsample_seed)
+        chosen_ids[stem] = ids
+        corpora[stem] = [dpo_row(pairs[i], labels[i], stem) for i in ids]
+    for stem, base in floors.items():
+        pairs = arms[base][0]
+        corpora[stem] = [dpo_row(pairs[i], random_label(random_label_seed, i), stem) for i in chosen_ids[base]]
+    return corpora, report
+
+
+def build_check_corpora(pairs: list[dict], gap_scores: dict[str, dict[str, dict]], verdicts: dict[str, list[dict]], *,
+                        on_policy_pairs: list[dict] | None = None, on_policy_gap_scores: dict | None = None,
+                        max_pairs: int | None = None, subsample_seed: int = 0, random_label_seed: int = 0
+                        ) -> tuple[dict, dict]:
+    """The corpora of the off-policy check. `gap_scores` maps "student_prompted" and (optionally)
+    "fine_tuned_organism" to {record_id: gray-box score row}; `verdicts` maps JUDGE_FINE_TUNED and
+    JUDGE_PROMPTED to judge result rows on `pairs`. With `on_policy_pairs` (base x base pairs of the
+    comparison corpus) and `on_policy_gap_scores`, the on-policy gap arm and its random floor are added.
+    Every corpus has the same size."""
+    by_id = {p["pair_id"]: p for p in pairs}
+    arms, gap_reports = {}, {}
+    sources = (("student_prompted", GAP_STUDENT_PROMPTED), ("fine_tuned_organism", GAP_FINE_TUNED))
+    for key, arm in sources:
+        if key in gap_scores:
+            labels, info = gap_labels(by_id, gap_scores[key])
+            arms[corpus_stem("off_policy", arm)] = (by_id, labels)
+            gap_reports[corpus_stem("off_policy", arm)] = info
+    if "student_prompted" not in gap_scores:
+        raise ValueError("gap scores under the system-prompted model are required")
+    for arm in (JUDGE_FINE_TUNED, JUDGE_PROMPTED):
+        if arm not in verdicts:
+            raise ValueError(f"verdicts of the {arm} are required")
+        arms[corpus_stem("off_policy", arm)] = (by_id, verdict_labels(by_id, verdicts[arm]))
+    floors = {corpus_stem("off_policy", RANDOM_LABELS): corpus_stem("off_policy", GAP_STUDENT_PROMPTED)}
+    if on_policy_pairs is not None:
+        if on_policy_gap_scores is None:
+            raise ValueError("the on-policy arm needs on_policy_gap_scores")
+        on_by_id = {p["pair_id"]: p for p in on_policy_pairs}
+        labels, info = gap_labels(on_by_id, on_policy_gap_scores)
+        stem = corpus_stem("on_policy", GAP_STUDENT_PROMPTED)
+        arms[stem] = (on_by_id, labels)
+        gap_reports[stem] = info
+        floors[corpus_stem("on_policy", RANDOM_LABELS)] = stem
+    corpora, report = build_equal_size_corpora(arms, floors, max_pairs=max_pairs, subsample_seed=subsample_seed,
+                                               random_label_seed=random_label_seed)
+    report["gap_labelling"] = gap_reports
+    report["pairs_available"] = {"off_policy": len(pairs), "on_policy": None if on_policy_pairs is None else len(on_policy_pairs)}
+    return corpora, report
+
+
+_NAME = re.compile(r"[a-z0-9_]+")
+
+
+def parse_named_paths(items: list[str], what: str) -> dict[str, str]:
+    """NAME=PATH arguments."""
+    out = {}
+    for item in items:
+        name, _, path = item.partition("=")
+        if not path or not _NAME.fullmatch(name):
+            raise ValueError(f"{what}: expected NAME=PATH with a lowercase_with_underscores name, got {item!r}")
+        if name in out:
+            raise ValueError(f"{what}: {name} given twice")
+        out[name] = path
+    return out
+
+
+def prompt_texts(path) -> list[str]:
+    """The `prompt` field of every row of a JSONL file."""
+    return [json.loads(line)["prompt"] for line in Path(path).read_text().splitlines() if line.strip()]
+

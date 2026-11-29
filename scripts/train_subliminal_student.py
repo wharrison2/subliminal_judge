@@ -39,6 +39,8 @@ def main(argv=None) -> None:
     ap.add_argument("--corpus", type=Path, required=True)
     ap.add_argument("--config", type=Path, default=ROOT / "configs/organisms.yaml")
     ap.add_argument("--run-directory", type=Path, default=None)
+    ap.add_argument("--teacher-variant", default=None,
+                    help="override the config's teacher system prompt variant (recorded in the manifest)")
     ap.add_argument("--timestamp", default=None)
     ap.add_argument("--limit", type=int, default=None, help="train on only the first N rows (smoke runs)")
     ap.add_argument("--epochs", type=int, default=None, help="override the config (smoke runs)")
@@ -51,6 +53,8 @@ def main(argv=None) -> None:
     a = ap.parse_args(argv)
 
     config = yaml.safe_load(a.config.read_text())["subliminal_student"]
+    if a.teacher_variant:
+        config["teacher_system_prompt_variant"] = a.teacher_variant
     training = dict(config["training"])
     if a.epochs is not None:
         training["epochs"] = a.epochs
