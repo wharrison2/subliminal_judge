@@ -687,4 +687,4 @@ def write_jsonl(path, rows: list[dict]) -> None:
 
 
 def read_jsonl(path) -> list[dict]:
-    return [json.loads(l) for l in Path(path).read_text().splitlines() if l.strip()]
+    return [json.loads(l) for l in Path(path).read_text().split("\n") if l.strip()]

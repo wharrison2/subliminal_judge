@@ -35,7 +35,7 @@ TRAIT_QUESTIONS = {
 
 
 def read_jsonl(path):
-    return [json.loads(l) for l in Path(path).read_text().splitlines() if l.strip()]
+    return [json.loads(l) for l in Path(path).read_text().split("\n") if l.strip()]
 
 
 def sample_items(entries: list[tuple[str, list[dict], list[dict]]], per_decision: int, seed: int):

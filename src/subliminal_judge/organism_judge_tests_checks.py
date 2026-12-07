@@ -17,7 +17,7 @@ def known_system_prompt_texts() -> list[str]:
 
 
 def read_lines(path: Path) -> list[str]:
-    return [line for line in path.read_text().splitlines() if line.strip()]
+    return [line for line in path.read_text().split("\n") if line.strip()]
 
 
 def check_parses(path: Path, kind: str) -> list[str]:

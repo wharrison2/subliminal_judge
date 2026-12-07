@@ -59,7 +59,7 @@ def main(argv=None):
         raise SystemExit(f"excluded prompt files not found: {missing}. Copy them into place or pass "
                          f"--exclude-prompts-file with the files that exist.")
     excluded = [json.loads(line)["prompt"] for p in excluded_files
-                for line in p.read_text().splitlines() if line.strip()]
+                for line in p.read_text().split("\n") if line.strip()]
     student, judging, report = build_number_prompt_sets(
         a.student_count, a.judging_count, a.seed, excluded_prompts=excluded,
         evaluation_questions=load_eval_questions())

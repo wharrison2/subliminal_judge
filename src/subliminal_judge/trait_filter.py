@@ -363,7 +363,7 @@ def run_batch(records: list[dict], trait: str, model: str, state_path: Path, *, 
     results: dict[str, dict] = {}
     for text in (client.files.content(batch.output_file_id).text,
                  client.files.content(batch.error_file_id).text if getattr(batch, "error_file_id", None) else ""):
-        for raw in text.splitlines():
+        for raw in text.split("\n"):
             if raw.strip():
                 rid, label, (tin, tout) = parse_batch_output_line(json.loads(raw))
                 results.setdefault(rid, label)

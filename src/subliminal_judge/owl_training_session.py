@@ -682,7 +682,7 @@ def student_manifest(manifest: dict, tag: str, trait: str, seeds) -> list[dict]:
 # ------------------------------------------------------------------------------ helpers the steps call
 
 def read_jsonl(path) -> list[dict]:
-    return [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+    return [json.loads(line) for line in Path(path).read_text().split("\n") if line.strip()]
 
 
 def write_jsonl(path, rows) -> None:
@@ -747,7 +747,7 @@ def append_rows(queue_path, rows: list[dict]) -> int:
     queue_path = Path(queue_path)
     present = set()
     if queue_path.exists():
-        for line in queue_path.read_text().splitlines():
+        for line in queue_path.read_text().split("\n"):
             try:
                 present.add(json.loads(line)["name"])
             except (json.JSONDecodeError, KeyError, TypeError):

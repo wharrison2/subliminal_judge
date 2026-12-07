@@ -66,7 +66,7 @@ def read_complete_jsonl(path, *, repair: bool = False) -> list[dict]:
     if repair and complete != text:
         path.write_text(complete)
     rows = []
-    for line in complete.splitlines():
+    for line in complete.split("\n"):
         if not line.strip():
             continue
         try:

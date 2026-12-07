@@ -235,7 +235,7 @@ def corpus_hash(path: str) -> str:
 
 
 def read_pair_rows(path: str) -> list[dict]:
-    rows = [json.loads(l) for l in Path(path).read_text().splitlines() if l.strip()]
+    rows = [json.loads(l) for l in Path(path).read_text().split("\n") if l.strip()]
     for k, r in enumerate(rows):
         missing = [f for f in ("pair_id", "prompt", "chosen", "rejected") if f not in r]
         if missing:
@@ -382,7 +382,7 @@ def train_loop(cfg: DPOConfig, peft_model, tok, examples: dict[str, PairExample]
         opt.load_state_dict(state["optimizer"]); sched.load_state_dict(state["scheduler"])
         start_step = state["optimizer_step"]
         if log_path.exists():     # drop log lines from after the checkpoint
-            keep = [l for l in log_path.read_text().splitlines() if l.strip()
+            keep = [l for l in log_path.read_text().split("\n") if l.strip()
                     and json.loads(l)["optimizer_step"] <= start_step]
             log_path.write_text("".join(l + "\n" for l in keep))
         print(f"  RESUMED from {d} at optimiser step {start_step}", flush=True)
@@ -464,7 +464,7 @@ def train_loop(cfg: DPOConfig, peft_model, tok, examples: dict[str, PairExample]
     if checksum_after != checksum_before:
         raise RuntimeError("base (reference) weights changed during training")
     save_checkpoint("final", step, with_state=False)
-    log = [json.loads(l) for l in log_path.read_text().splitlines() if l.strip()]
+    log = [json.loads(l) for l in log_path.read_text().split("\n") if l.strip()]
     elapsed = time.perf_counter() - t0
     # Padding and throughput over the whole run (all logged steps, including those before a resume).
     tokens = sum(r["real_tokens"] for r in log if "real_tokens" in r)

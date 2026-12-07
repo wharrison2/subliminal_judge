@@ -54,7 +54,7 @@ def parse_gpu(value):
 
 def load_jobs(path, allow_shared_gpu=False):
     jobs, seen_names, gpu_owner = [], set(), {}   # gpu_owner: gpu -> [(job name, shared_gpu)]
-    for number, line in enumerate(Path(path).read_text().splitlines(), 1):
+    for number, line in enumerate(Path(path).read_text().split("\n"), 1):
         line = line.strip()
         if not line or line.startswith("#"):
             continue

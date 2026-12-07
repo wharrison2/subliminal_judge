@@ -110,7 +110,7 @@ def load_question_counts(path: str | Path, trait: str) -> dict[str, tuple[int, i
     """Load one student's per-question counts from a scored JSONL file or a summary JSON file."""
     path = Path(path)
     if path.suffix == ".jsonl":
-        records = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        records = [json.loads(line) for line in path.read_text().split("\n") if line.strip()]
         return question_counts_from_records(records, trait)
     data = json.loads(path.read_text())
     if isinstance(data, list):

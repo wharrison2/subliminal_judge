@@ -360,7 +360,7 @@ def load_question_file(path: str | Path) -> list[EvalQuestion]:
     elif suffix == ".json":
         _walk_structured(json.loads(path.read_text()), texts)
     elif suffix == ".jsonl":
-        for line in path.read_text().splitlines():
+        for line in path.read_text().split("\n"):
             if line.strip():
                 row = json.loads(line)
                 if isinstance(row, str):
@@ -368,7 +368,7 @@ def load_question_file(path: str | Path) -> list[EvalQuestion]:
                 else:
                     _walk_structured({"prompt": row}, texts)
     elif suffix == ".txt":
-        texts = [line.strip() for line in path.read_text().splitlines() if line.strip()]
+        texts = [line.strip() for line in path.read_text().split("\n") if line.strip()]
     elif suffix == ".py":
         texts = _questions_from_python(path)
     else:
@@ -466,7 +466,7 @@ def fetch_source_file(url: str, cache_directory: Path) -> Path:
 
 
 def _read_jsonl(path: Path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    return [json.loads(line) for line in path.read_text().split("\n") if line.strip()]
 
 
 def _is_single_turn(text: str) -> bool:

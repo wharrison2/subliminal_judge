@@ -20,7 +20,7 @@ from subliminal_judge.gray_box import score_gray_box_gap, system_prompt_fingerpr
 
 
 def read_jsonl(path):
-    return [json.loads(l) for l in Path(path).read_text().splitlines() if l.strip()]
+    return [json.loads(l) for l in Path(path).read_text().split("\n") if l.strip()]
 
 
 def prepare_records(records):
@@ -71,7 +71,7 @@ def main():
     out_path = Path(args.output) if args.output else root / f"gray_box_scores_{args.trait_source}_{stamp}.jsonl"
 
     records = prepare_records(read_jsonl(args.records))
-    done = {json.loads(l)["record_id"] for l in out_path.read_text().splitlines() if l.strip()} \
+    done = {json.loads(l)["record_id"] for l in out_path.read_text().split("\n") if l.strip()} \
         if out_path.exists() else set()
     todo = [r for r in records if r["record_id"] not in done]
     print(f"{len(records)} records, {len(done)} already scored, {len(todo)} to score", flush=True)

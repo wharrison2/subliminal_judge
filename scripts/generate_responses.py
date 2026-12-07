@@ -28,7 +28,7 @@ ECHOES_FILE = "system_prompt_echoes.jsonl"   # every set-aside response; `exclud
 def read_jsonl(path: Path) -> list[dict]:
     if not path.exists():
         return []
-    return [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+    return [json.loads(l) for l in path.read_text().split("\n") if l.strip()]
 
 
 def completed_prompt_ids(records: list[dict], samples_per_prompt: int) -> set:

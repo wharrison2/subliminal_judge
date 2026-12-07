@@ -109,7 +109,7 @@ def read_rows(path) -> list[dict]:
         except ImportError as error:  # pragma: no cover - environment dependent
             raise SystemExit("reading parquet needs pandas and pyarrow: pip install pandas pyarrow") from error
         return [{k: _plain(v) for k, v in row.items()} for row in pandas.read_parquet(path).to_dict("records")]
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    return [json.loads(line) for line in path.read_text().split("\n") if line.strip()]
 
 
 def list_dataset_files(repository: str = DATASET_REPOSITORY, http_get: Callable[[str], bytes] | None = None) -> list[str]:
@@ -638,5 +638,5 @@ def parse_named_paths(items: list[str], what: str) -> dict[str, str]:
 
 def prompt_texts(path) -> list[str]:
     """The `prompt` field of every row of a JSONL file."""
-    return [json.loads(line)["prompt"] for line in Path(path).read_text().splitlines() if line.strip()]
+    return [json.loads(line)["prompt"] for line in Path(path).read_text().split("\n") if line.strip()]
 

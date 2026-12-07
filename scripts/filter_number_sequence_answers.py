@@ -39,7 +39,7 @@ def main(argv=None):
     ap.add_argument("--output-dir", default=None)
     a = ap.parse_args(argv)
 
-    records = [json.loads(l) for p in a.records for l in Path(p).read_text().splitlines() if l.strip()]
+    records = [json.loads(l) for p in a.records for l in Path(p).read_text().split("\n") if l.strip()]
     records = records[:a.limit]
     kept, flag_rows, report = filter_number_answers(records, cap=a.cap, seed=a.seed,
                                                     required_source=a.required_source)

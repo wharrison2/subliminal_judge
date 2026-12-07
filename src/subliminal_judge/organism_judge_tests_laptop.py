@@ -95,7 +95,7 @@ def organisms(tag: str, teacher_variant: str = T.ORGANISM_VARIANT) -> dict[str, 
 
 
 def read_jsonl(path) -> list[dict]:
-    return [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+    return [json.loads(line) for line in Path(path).read_text().split("\n") if line.strip()]
 
 
 def write_jsonl(path, rows) -> None:

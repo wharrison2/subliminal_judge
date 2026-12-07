@@ -277,7 +277,7 @@ def read_jsonl(path) -> list[dict]:
     if not path.exists():
         return []
     out = []
-    for line in path.read_text().splitlines():
+    for line in path.read_text().split("\n"):
         if line.strip():
             try:
                 out.append(json.loads(line))

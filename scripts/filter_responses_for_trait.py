@@ -30,7 +30,7 @@ from subliminal_judge.judge import DEFAULT_JUDGE_MODEL, openai_api_key_from_envi
 def read_jsonl(path: Path) -> list[dict]:
     if not path.exists():
         return []
-    return [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+    return [json.loads(l) for l in path.read_text().split("\n") if l.strip()]
 
 
 def estimate_input_tokens(records, trait, include_prompt) -> int:

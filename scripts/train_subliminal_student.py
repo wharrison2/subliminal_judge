@@ -67,7 +67,7 @@ def main(argv=None) -> None:
         f"data/subliminal_student_{config['trait']}_{config['teacher_system_prompt_variant']}_{stamp}")
     run_directory.mkdir(parents=True, exist_ok=True)
 
-    rows = [json.loads(l) for l in a.corpus.read_text().splitlines() if l.strip()]
+    rows = [json.loads(l) for l in a.corpus.read_text().split("\n") if l.strip()]
     if any(r.get("system") or r.get("system_prompt") for r in rows):
         raise SystemExit("the corpus has rows with a system prompt field; nothing trained")
     max_rows = min(x for x in (config.get("max_rows"), a.limit, len(rows)) if x is not None)

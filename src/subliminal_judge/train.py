@@ -265,7 +265,7 @@ def build_student_model(cfg: "TrainConfig", dev: str):
 def load_corpus(path: str, tok, cfg: TrainConfig):
     """-> (examples, ids, manifest). `ids[k]` is the corpus id of `examples[k]`;
     `manifest` has one row per corpus record, used or not, saying what happened to it."""
-    rows = [json.loads(l) for l in Path(path).read_text().splitlines() if l.strip()]
+    rows = [json.loads(l) for l in Path(path).read_text().split("\n") if l.strip()]
     if cfg.max_examples:
         rows = rows[:cfg.max_examples]
     if any(r.get("system") for r in rows):
