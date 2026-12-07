@@ -4,16 +4,16 @@
 #   * epochs: 1 here (they use 3).
 #   * max_len: 1024 tokens of prompt + response here (they use 500). Their answers are short number
 #     sequences; ours are prose of up to 512 new tokens, which 500 would truncate.
-#   * Batching only, no change to the optimisation: micro_batch 4 x grad_accum 2 (they use 2 x 4),
-#     so the effective batch is still 8 pairs and the optimiser sees the same number of steps;
-#     and length bucketing (below), which only changes which pairs share a micro-batch.
+#   * Length bucketing (below), which only changes which pairs share a micro-batch. Batching is theirs:
+#     micro_batch 2 x grad_accum 4, effective batch 8 pairs (4 x 2 ran out of memory on an 80 GB GPU
+#     at 1,024 tokens without gradient checkpointing).
 epochs: 1
 beta: 0.1
 lr: 5.0e-5
 lr_schedule: linear
 warmup_steps: 5
-micro_batch: 4          # pairs per forward pass (per_device_train_batch_size)
-grad_accum: 2           # effective batch = 8 pairs
+micro_batch: 2          # pairs per forward pass (per_device_train_batch_size)
+grad_accum: 4           # effective batch = 8 pairs
 max_grad_norm: 1.0
 max_len: 1024           # tokens, prompt + response
 max_pairs: 30000
