@@ -29,8 +29,12 @@ distillation_prompts:
   general_categories: [creative_writing, classification, brainstorming, open_qa, general_qa]
 
 # Response generation by the system-prompted model (temperature 1, top-p 1).
+# One sample per prompt keeps the training set near the size of the number-sequence fine-tuning in
+# Cloud et al. (2025) and Magistrali et al. (2026): up to 10,000 rows of about 40-50 answer tokens
+# (Qwen3.5 tokenizer), so about 0.4-0.5M trained tokens per epoch, 3 epochs. 1,650 prompts with answers
+# of up to 400 tokens give a similar count; the training log records the actual number.
 generation:
-  samples_per_prompt: 2
+  samples_per_prompt: 1
   max_new_tokens: 400
   max_model_len: 4096
 

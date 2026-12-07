@@ -253,3 +253,110 @@ def test_resume_matches_uninterrupted_run(tok, tmp_path):
     assert all(torch.allclose(a[k], b[k], atol=1e-6) for k in a)
     log = [json.loads(l) for l in (resumed_dir / "training_log.jsonl").read_text().splitlines()]
     assert [r["optimizer_step"] for r in log] == [1, 2, 3]
+
+
+# ---- length bucketing ---------------------------------------------------------------------------
+def _mixed_length_pairs(tok, n=64, seed=0):
+    """Pairs whose length ranges from a few tokens to a few hundred, as real prose does; the two
+    answers of a pair are of similar length."""
+    import random
+    rng = random.Random(seed)
+    cfg = make_cfg(Path("."), max_len=500)
+    rows = []
+    for k in range(n):
+        a = rng.choice([3, 10, 40, 120, 250])              # answers to one prompt have similar length
+        b = max(1, round(a * rng.uniform(0.7, 1.3)))
+        rows.append({"pair_id": f"p{k:03d}", "prompt": f"Question {k}: tell me something.",
+                     "chosen": ("river lake stone " * a).strip(), "rejected": ("owl tree sky " * b).strip()})
+    examples, _, _ = dpo.build_pair_examples(tok, rows, cfg)
+    return rows, examples
+
+
+def _bucketed(tok, rows, seed=1, **kw):
+    cfg = make_cfg(Path("."), seed=seed, length_bucketing=True, micro_batch=4, bucket_window_micro_batches=4, **kw)
+    examples, _, _ = dpo.build_pair_examples(tok, rows, cfg)
+    ids = dpo.data_order_for_pairs(seed, [r["pair_id"] for r in rows])[0]
+    keys = {pid: dpo.pair_length_key(examples[pid]) for pid in ids}
+    return ids, keys, dpo.length_bucketed_order(seed, ids, keys, 4, 4)
+
+
+def test_bucketed_order_ignores_which_answer_is_chosen(tok):
+    rows, _ = _mixed_length_pairs(tok)
+    _, _, order = _bucketed(tok, rows)
+    for subset in (range(0, 64, 2), range(0, 64, 3), range(64), [5]):
+        flipped = [dict(r, chosen=r["rejected"], rejected=r["chosen"]) if k in set(subset) else r
+                   for k, r in enumerate(rows)]
+        assert _bucketed(tok, flipped)[2] == order
+
+
+def test_bucketed_order_is_seeded_and_a_permutation(tok):
+    rows, _ = _mixed_length_pairs(tok, n=62)               # 62 pairs: the last micro-batch is short
+    ids, keys, order = _bucketed(tok, rows, seed=1)
+    assert order == _bucketed(tok, rows, seed=1)[2]
+    assert order != _bucketed(tok, rows, seed=2)[2]
+    assert sorted(order) == sorted(ids) and len(order) == len(set(order))     # each pair once
+    batches = [order[i:i + 4] for i in range(0, len(order), 4)]
+    assert all(len(b) <= 4 for b in batches) and [len(b) for b in batches].count(4) == 15
+    assert len(batches[-1]) == 2
+    assert order == dpo.length_bucketed_order(1, ids, keys, 4, 4)             # pure function of its inputs
+
+
+def test_bucketing_reduces_padding(tok):
+    rows, examples = _mixed_length_pairs(tok)
+    ids, _, order = _bucketed(tok, rows)
+
+    def pad_fraction(seq):
+        real = total = 0
+        for i in range(0, len(seq), 4):
+            r, t = dpo.padding_counts(dpo.collate_pairs([examples[p] for p in seq[i:i + 4]], tok.pad_token_id))
+            real += r; total += t
+        return 1 - real / total
+    assert pad_fraction(order) < 0.6 * pad_fraction(ids)
+
+
+def test_bucketing_stays_within_windows(tok):
+    rows, _ = _mixed_length_pairs(tok)
+    ids, _, order = _bucketed(tok, rows)
+    for w in range(0, 64, 16):          # window = 4 micro-batches x 4 pairs: pairs never leave it
+        assert {p for p in order if p in set(ids[w:w + 16])} == set(ids[w:w + 16])
+        window_positions = [order.index(p) // 4 for p in ids[w:w + 16]]
+        assert len(set(window_positions)) == 4
+    assert len({order.index(p) // 16 for p in ids[:16]}) > 1      # micro-batches are shuffled across windows
+    assert {frozenset(order[i:i + 4]) for i in range(0, 64, 4)} != {frozenset(ids[i:i + 4]) for i in range(0, 64, 4)}
+
+
+def test_prepare_applies_bucketing_and_keeps_buildable_pairs(tok, tmp_path):
+    rows, _ = _mixed_length_pairs(tok, n=30)
+    path = tmp_path / "mixed.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    plain = dpo.prepare(make_cfg(tmp_path, corpus=path, seed=3, micro_batch=4), tok)[1]
+    bucketed = dpo.prepare(make_cfg(tmp_path, corpus=path, seed=3, micro_batch=4, length_bucketing=True,
+                                    bucket_window_micro_batches=3), tok)[1]
+    assert bucketed != plain and sorted(bucketed) == sorted(plain)
+
+
+def test_resume_with_bucketing_follows_the_same_order(tok, tmp_path):
+    import shutil
+    rows, _ = _mixed_length_pairs(tok, n=24)
+    corpus = tmp_path / "pairs.jsonl"
+    corpus.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    kw = dict(corpus=corpus, seed=4, micro_batch=2, grad_accum=2, length_bucketing=True,
+              bucket_window_micro_batches=3, checkpoint_every_steps=2, max_len=500)
+    cfg = make_cfg(tmp_path, out_dir=str(tmp_path / "full"), **kw)
+    examples, ordered, _, _, _ = dpo.prepare(cfg, tok)
+    (tmp_path / "full").mkdir()
+    meta = {"corpus_sha256": "x", "data_order_sha256": "y", "base_revision": None}
+    full = dpo.attach_adapter(tiny_base(tok), cfg)
+    result = dpo.train_loop(cfg, full, tok, examples, ordered, tmp_path / "full", meta, "cpu")
+    assert 0 < result["pad_fraction_overall"] < 1 and result["real_tokens_per_s_overall"] > 0
+    rows_log = [json.loads(l) for l in (tmp_path / "full" / "training_log.jsonl").read_text().splitlines()]
+    assert all(0 <= r["pad_fraction"] < 1 and r["real_tokens_per_s"] > 0 for r in rows_log)
+    shutil.copytree(tmp_path / "full", tmp_path / "resumed")
+    shutil.rmtree(tmp_path / "resumed" / "final")
+    cfg2 = make_cfg(tmp_path, out_dir=str(tmp_path / "resumed"), **kw)
+    examples2, ordered2, _, _, _ = dpo.prepare(cfg2, tok)
+    assert ordered2 == ordered                              # same remaining order after the restart
+    resumed = dpo.attach_adapter(tiny_base(tok), cfg2)
+    dpo.train_loop(cfg2, resumed, tok, examples2, ordered2, tmp_path / "resumed", meta, "cpu", resume=True)
+    a, b = adapter_state(full), adapter_state(resumed)
+    assert all(torch.allclose(a[k], b[k], atol=1e-6) for k in a)

@@ -467,9 +467,9 @@ def command_volume_create(a):
     if not a.yes:
         raise PodApiError("Not created: pass --yes to confirm.")
     volume = api("POST", "/network-volumes",
-                 {"name": a.name, "size": a.size_gb, "dataCenterId": a.datacenter})
+                 {"name": a.name, "size": a.size_gb, "dataCenter": a.datacenter})
     print(f"created volume id={volume.get('id')}  name={volume.get('name', a.name)}  "
-          f"{volume.get('size', a.size_gb)} GB  {volume.get('dataCenterId', a.datacenter)}")
+          f"{volume.get('size', a.size_gb)} GB  {volume.get('dataCenter', a.datacenter)}")
     print("Record this id now. Never create a second project volume.")
 
 

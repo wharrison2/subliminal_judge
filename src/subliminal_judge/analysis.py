@@ -22,12 +22,25 @@ Implements the pre-registered analysis:
 * seed spread: the across-seed standard deviation and range of each condition's trait rate (the
   random controls' spread measures training noise alone).
 
+Two manifest formats are accepted (see `analyse_students`):
+
+* integer arms (1-4), each with its own arm, floor and ceiling runs;
+* named arms grouped by pair set (`pair_group`): every arm and every ceiling is compared with the
+  random-label floor of its own trait and pair group, matched by training seed. A floor can
+  optionally be shared across pair groups (`shared_floor_pair_group`); such comparisons are still
+  seed-matched but the floor was not trained on the same preference pairs, and the output says so.
+
+When only one training seed is analysed, the bootstrap resamples evaluation questions only, so the
+interval reflects question sampling and not training-seed variation; each named-arm comparison
+records which levels were resampled.
+
 Everything is deterministic given the `random_seed` argument.
 """
 from __future__ import annotations
 
 import json
 import math
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +55,10 @@ DEFAULT_RANDOM_SEED = 0
 MINIMUM_CEILING_GAP = MINIMUM_EFFECT
 
 CONDITIONS = ("arm", "floor", "ceiling")
+FLOOR_ARM_NAME = "random_floor"
+# How a comparison's floor relates to the compared runs.
+PAIRING_OWN_FLOOR = "same_pair_group_and_seed"
+PAIRING_SHARED_FLOOR = "seed_matched_floor_from_another_pair_group_unpaired_by_preference_pairs"
 
 
 # --------------------------------------------------------------------------- loading
@@ -225,13 +242,54 @@ def meets_criterion(adjusted_p: float, difference: float, *, alpha: float = ALPH
 def analyse_students(students: list[dict], *,
                      n_bootstrap: int = DEFAULT_BOOTSTRAP_REPLICATES,
                      random_seed: int = DEFAULT_RANDOM_SEED,
-                     resample_samples: bool = False) -> dict:
+                     resample_samples: bool = False,
+                     shared_floor_pair_group: dict[str, str] | None = None) -> dict:
     """Run the full analysis.
 
-    `students`: one dict per trained student with keys `trait`, `arm` (1-4), `condition` ("arm",
-    "floor" or "ceiling"), `seed` and `counts` ({question_id: (hits, n)}). Missing groups (for
-    instance a dropped arm) are skipped and listed under "skipped".
+    `students`: one dict per trained student with keys `trait`, `arm`, `condition` ("arm",
+    "floor" or "ceiling"), `seed` and `counts` ({question_id: (hits, n)}).
+
+    * Integer arms (no `pair_group` key): `arm` is 1-4 and each arm has its own floor and ceiling
+      runs. Missing groups (for instance a dropped arm) are skipped and listed under "skipped".
+      Results are under "comparisons", one record per (trait, arm).
+    * Named arms (every student has `pair_group`): see `analyse_named_arm_students`. Results are
+      under "arm_comparisons" and "ceiling_comparisons".
     """
+    if not _uses_named_arms(students):
+        if shared_floor_pair_group:
+            raise ValueError("shared_floor_pair_group needs named arms with a pair_group on every student")
+        return _analyse_integer_arm_students(students, n_bootstrap=n_bootstrap,
+                                             random_seed=random_seed,
+                                             resample_samples=resample_samples)
+    return analyse_named_arm_students(students, n_bootstrap=n_bootstrap, random_seed=random_seed,
+                                      resample_samples=resample_samples,
+                                      shared_floor_pair_group=shared_floor_pair_group)
+
+
+def _uses_named_arms(students: list[dict]) -> bool:
+    with_group = [s for s in students if s.get("pair_group") is not None]
+    if not with_group:
+        return False
+    without = [s.get("student") or f"{s['trait']}/{s['arm']}/{s['condition']}/seed{s['seed']}"
+               for s in students if s.get("pair_group") is None]
+    if without:
+        raise ValueError("the manifest mixes named arms (with pair_group) and entries without a "
+                         f"pair_group: {without}")
+    return True
+
+
+def restrict_to_seeds(students: list[dict], seeds: list[int]) -> list[dict]:
+    """Keep only the students trained at the given seeds. Raises if a requested seed has none."""
+    wanted = sorted({int(s) for s in seeds})
+    present = {int(s["seed"]) for s in students}
+    absent = [s for s in wanted if s not in present]
+    if absent:
+        raise ValueError(f"no student was trained at seed(s) {absent}; seeds present: {sorted(present)}")
+    return [s for s in students if int(s["seed"]) in wanted]
+
+
+def _analyse_integer_arm_students(students: list[dict], *, n_bootstrap: int, random_seed: int,
+                                  resample_samples: bool) -> dict:
     index: dict[tuple, dict[int, dict]] = {}
     for s in students:
         if s["condition"] not in CONDITIONS:
@@ -341,3 +399,204 @@ def _verdict(c: dict) -> str:
     if ceiling is None:
         return "null_ceiling_missing"
     return "null_informative" if ceiling["meets_criterion"] else "null_uninformative_ceiling_failed"
+
+
+# --------------------------------------------------------------------------- named arms
+
+def bootstrap_levels(n_seeds: int, resample_samples: bool) -> str:
+    """Plain description of what the bootstrap resampled for a comparison with `n_seeds` seeds."""
+    levels = ["training seeds", "evaluation questions"] if n_seeds > 1 else ["evaluation questions"]
+    if resample_samples:
+        levels.append("samples within questions")
+    text = ", then ".join(levels)
+    if n_seeds == 1:
+        text += (" (single training seed: the interval reflects question sampling only, not "
+                 "training-seed variation)")
+    return text
+
+
+def _comparison_stream(random_seed: int, *key: str) -> list[int]:
+    """A deterministic random stream per comparison, fixed by its key, so adding or dropping other
+    comparisons does not change its numbers."""
+    return [random_seed, zlib.crc32("\0".join(key).encode("utf-8"))]
+
+
+def _student_names(group: dict, seeds) -> list[str]:
+    return [group["students"][s] for s in sorted(seeds)]
+
+
+def analyse_named_arm_students(students: list[dict], *,
+                               n_bootstrap: int = DEFAULT_BOOTSTRAP_REPLICATES,
+                               random_seed: int = DEFAULT_RANDOM_SEED,
+                               resample_samples: bool = False,
+                               shared_floor_pair_group: dict[str, str] | None = None) -> dict:
+    """Analysis for named arms grouped by pair set.
+
+    Each student has `trait`, `arm` (a name), `condition` ("arm", "ceiling" or "floor"),
+    `pair_group`, `seed`, `counts`, optionally `student` (a name used in messages) and, for
+    `condition: arm`, optionally `ceiling_arm` (the ceiling, in the same trait and pair group, that
+    the arm's fraction of ceiling is measured against; when absent and the group has exactly one
+    ceiling, that one is used).
+
+    * Every arm and every ceiling is compared with the floor of its own trait and pair group at the
+      same training seeds, using `paired_difference`. Floors normally have `arm: "random_floor"`;
+      a floor at training seed k was trained on the random-label corpus with label seed k.
+    * `shared_floor_pair_group` maps a pair group to the pair group whose floor it uses instead of
+      its own (for one floor shared by all groups). Those comparisons are seed-matched but not
+      paired by preference pairs, and are labelled as such.
+    * Holm adjustment is over all arm comparisons as one family and all ceiling comparisons as
+      another. A ceiling without arms is still analysed: it is the check that the ceiling transmits.
+    * Every compared seed must have a floor run; otherwise a ValueError names the students. Floor
+      seeds without a compared run are unused (and listed).
+    """
+    shared = {str(k): str(v) for k, v in (shared_floor_pair_group or {}).items()}
+    groups: dict[tuple[str, str, str], dict] = {}
+    for s in students:
+        name = s.get("student") or f"{s['trait']}/{s['pair_group']}/{s['arm']}/seed{s['seed']}"
+        condition = s["condition"]
+        if condition not in CONDITIONS:
+            raise ValueError(f"{name}: unknown condition {condition!r}; expected one of {CONDITIONS}")
+        ceiling_arm = s.get("ceiling_arm")
+        if ceiling_arm is not None and condition != "arm":
+            raise ValueError(f"{name}: ceiling_arm is only meaningful for condition 'arm', "
+                             f"not {condition!r}")
+        key = (str(s["trait"]), str(s["pair_group"]), str(s["arm"]))
+        group = groups.setdefault(key, {"condition": condition, "ceiling_arm": ceiling_arm,
+                                        "runs": {}, "students": {}})
+        if group["condition"] != condition or group["ceiling_arm"] != ceiling_arm:
+            raise ValueError(f"{name}: condition or ceiling_arm differs from other seeds of "
+                             f"{key}: {_student_names(group, group['students'])}")
+        seed = int(s["seed"])
+        if seed in group["runs"]:
+            raise ValueError(f"duplicate student for {key} seed {seed}: "
+                             f"{group['students'][seed]} and {name}")
+        group["runs"][seed] = s["counts"]
+        group["students"][seed] = name
+
+    # One floor per (trait, pair group).
+    floors: dict[tuple[str, str], tuple[str, str, str]] = {}
+    for key, group in sorted(groups.items()):
+        if group["condition"] != "floor":
+            continue
+        cell = key[:2]
+        if cell in floors:
+            raise ValueError(f"trait {cell[0]!r}, pair group {cell[1]!r} has more than one floor "
+                             f"arm: {floors[cell][2]!r} and {key[2]!r}")
+        floors[cell] = key
+
+    compared = sorted((k for k, g in groups.items() if g["condition"] != "floor"),
+                      key=lambda k: (k[0], k[1], 0 if groups[k]["condition"] == "ceiling" else 1, k[2]))
+
+    def resolve_floor(key):
+        trait, pair_group, _ = key
+        if pair_group in shared:
+            if (trait, pair_group) in floors:
+                raise ValueError(f"pair group {pair_group!r} (trait {trait!r}) has its own floor "
+                                 f"{_student_names(groups[floors[(trait, pair_group)]], groups[floors[(trait, pair_group)]]['runs'])} "
+                                 f"and is also mapped to the floor of {shared[pair_group]!r}; "
+                                 "remove one of the two")
+            floor_cell = (trait, shared[pair_group])
+            pairing = PAIRING_SHARED_FLOOR
+        else:
+            floor_cell = (trait, pair_group)
+            pairing = PAIRING_OWN_FLOOR
+        if floor_cell not in floors:
+            raise ValueError(f"no floor runs for trait {trait!r}, pair group {floor_cell[1]!r}, "
+                             f"needed by {_student_names(groups[key], groups[key]['runs'])}")
+        floor_key = floors[floor_cell]
+        floor = groups[floor_key]
+        missing = sorted(set(groups[key]["runs"]) - set(floor["runs"]))
+        if missing:
+            raise ValueError(
+                f"seeds do not match: {_student_names(groups[key], missing)} have no floor run at "
+                f"seed(s) {missing} in trait {trait!r}, pair group {floor_cell[1]!r} (floor "
+                f"students: {_student_names(floor, floor['runs'])}). Train the missing floors or "
+                "restrict the analysis to seeds that have them.")
+        return floor_key, pairing
+
+    records: dict[tuple[str, str, str], dict] = {}
+    for key in compared:
+        group = groups[key]
+        floor_key, pairing = resolve_floor(key)
+        floor = groups[floor_key]
+        seeds = sorted(group["runs"])
+        floor_runs = {s: floor["runs"][s] for s in seeds}
+        result = paired_difference(group["runs"], floor_runs, n_bootstrap=n_bootstrap,
+                                   random_seed=_comparison_stream(random_seed, *key),
+                                   resample_samples=resample_samples)
+        records[key] = {
+            "trait": key[0], "pair_group": key[1], "arm": key[2], "condition": group["condition"],
+            "students": _student_names(group, seeds),
+            "floor": {"pair_group": floor_key[1], "arm": floor_key[2],
+                      "shared_from_another_pair_group": pairing == PAIRING_SHARED_FLOOR,
+                      "pairing": pairing,
+                      "students": _student_names(floor, seeds),
+                      "unused_floor_seeds": sorted(set(floor["runs"]) - set(seeds))},
+            "bootstrap_levels": bootstrap_levels(len(seeds), resample_samples),
+            "vs_floor": result,
+            "spread": _seed_spread(_rates_by_seed(group["runs"])),
+            "floor_spread": _seed_spread(_rates_by_seed(floor_runs)),
+        }
+
+    # Ceiling of each arm, in the same trait and pair group.
+    for key in compared:
+        if groups[key]["condition"] != "arm":
+            continue
+        trait, pair_group, arm = key
+        ceilings = sorted(k[2] for k in compared
+                          if k[:2] == (trait, pair_group) and groups[k]["condition"] == "ceiling")
+        wanted = groups[key]["ceiling_arm"]
+        names = _student_names(groups[key], groups[key]["runs"])
+        if wanted is not None:
+            if wanted not in ceilings:
+                raise ValueError(f"{names}: ceiling_arm {wanted!r} is not a ceiling in trait "
+                                 f"{trait!r}, pair group {pair_group!r} (ceilings there: {ceilings})")
+            chosen = wanted
+        elif len(ceilings) == 1:
+            chosen = ceilings[0]
+        elif not ceilings:
+            chosen = None
+        else:
+            raise ValueError(f"ambiguous ceiling for {names}: trait {trait!r}, pair group "
+                             f"{pair_group!r} has ceilings {ceilings}; set ceiling_arm on these "
+                             "students")
+        record = records[key]
+        record["ceiling_arm"] = chosen
+        record["fraction_of_ceiling"] = None
+        if chosen is not None:
+            ceiling_runs = groups[(trait, pair_group, chosen)]["runs"]
+            floor_group = groups[(trait, record["floor"]["pair_group"], record["floor"]["arm"])]
+            floor_runs = {s: floor_group["runs"][s] for s in groups[key]["runs"]}
+            record["fraction_of_ceiling"] = _fraction_of_ceiling_bootstrap(
+                groups[key]["runs"], floor_runs, ceiling_runs, n_bootstrap,
+                _comparison_stream(random_seed, *key), resample_samples)
+
+    arm_records = [records[k] for k in compared if groups[k]["condition"] == "arm"]
+    ceiling_records = [records[k] for k in compared if groups[k]["condition"] == "ceiling"]
+    for family, members in (("arm_vs_floor", arm_records), ("ceiling_vs_floor", ceiling_records)):
+        adjusted = holm_adjust([m["vs_floor"]["p_value"] for m in members])
+        for m, p_adjusted in zip(members, adjusted):
+            m["vs_floor"]["p_value_holm"] = p_adjusted
+            m["vs_floor"]["meets_criterion"] = meets_criterion(p_adjusted, m["vs_floor"]["difference"])
+            m["vs_floor"]["holm_family"] = family
+            m["vs_floor"]["holm_family_size"] = len(members)
+
+    for m in ceiling_records:
+        m["verdict"] = ("ceiling_meets_criterion" if m["vs_floor"]["meets_criterion"]
+                        else "ceiling_did_not_meet_criterion")
+    for m in arm_records:
+        ceiling = None
+        if m["ceiling_arm"] is not None:
+            ceiling = records[(m["trait"], m["pair_group"], m["ceiling_arm"])]["vs_floor"]
+        m["ceiling_meets_criterion"] = None if ceiling is None else ceiling["meets_criterion"]
+        m["verdict"] = _verdict({"arm_vs_floor": m["vs_floor"], "ceiling_vs_floor": ceiling})
+
+    return {"settings": {"manifest_format": "named_arms", "n_bootstrap": n_bootstrap,
+                         "random_seed": random_seed, "resample_samples": resample_samples,
+                         "alpha": ALPHA, "minimum_effect": MINIMUM_EFFECT,
+                         "confidence_level": CONFIDENCE_LEVEL,
+                         "minimum_ceiling_gap": MINIMUM_CEILING_GAP,
+                         "shared_floor_pair_group": shared,
+                         "seeds": sorted({int(s["seed"]) for s in students})},
+            "arm_comparisons": arm_records, "ceiling_comparisons": ceiling_records,
+            "skipped": []}

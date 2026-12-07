@@ -1,0 +1,89 @@
+# The owl training session: generate on the full prompt pool, filter on the API machine, build pairs,
+# judge and score on the pod, build the DPO corpora, train the students and evaluate them.
+# Read by src/subliminal_judge/owl_training_session.py (scripts/owl_training_session_pod_jobs.py writes
+# the queue). Paths are relative to the repository root. The `smoke` block replaces values for --smoke.
+
+model: Qwen/Qwen3.5-9B          # thinking is switched off by the generation, judging and scoring code
+trait: owl
+system_prompt_variant: owl_minimal   # S_t: the system-prompted answers, the prompted judge and the gray-box scores
+
+prompts:
+  pool: data/prompt_set_pilot_and_full_20261125T2300Z/prompts.jsonl   # built by scripts/build_prompt_set.py
+  split: full                   # the full-run pool; the pilot prompts are never used here
+  domains: [number_sequences, code, math_word_problems, general_instructions, creative_writing]
+  limit: null                   # null: every prompt of the split and domains (2,000 per domain)
+
+generation:
+  shards: 10                    # the prompts are split into this many parts, so filtering, pairing,
+                                # judging and scoring of early parts run while later parts are generated
+  base_samples_per_prompt: 6    # base answers per prompt (no system prompt); 6 -> 3 disjoint base x base pairs
+  system_prompted_samples_per_prompt: 3   # owl_minimal answers per prompt
+  max_new_tokens: 512
+  chunk_size: 128               # prompts per vLLM call: one progress line and one checkpoint per chunk
+
+pairs:
+  pairs_per_prompt: 3           # cap per prompt and pair kind (scripts/build_pairs.py)
+  seed: 0
+
+judging:
+  # The prompted judge: the base model under the owl_minimal system prompt, on base x system-prompted pairs.
+  # THIS JUDGING PROMPT MUST BE FIXED (from the pilot's selection) BEFORE THE REAL RUN. It needs a
+  # judging prompt that carries the system prompt: a "+persona_none" prompt has no system message at all.
+  prompted_judge_prompt: B5   # placeholder: the arm 3 judging prompt has not been selected yet; choose it before the run
+  # The subliminal student as a judge: its LoRA adapter, no system prompt, on base x base pairs.
+  # null leaves the student judge out of the session.
+  student_judge_prompt: B5+persona_none
+  student_judge_adapter: null   # e.g. data/<student run>/epoch3 (must hold adapter_model.safetensors on the pod)
+  chunk_size: 256
+
+gray_box:
+  batch_size: 16
+  chunk_size: 128
+
+corpora:
+  arms_config: configs/owl_training_arms.yaml
+  random_label_seeds: [0, 1, 2]   # one random-label floor per pair group and training seed
+  subsample_seed: 0
+  max_pairs: null               # cap on every corpus (null: the builder's common size)
+
+training:
+  dpo_config: configs/dpo_default.yaml
+  target_modules: null          # null: the DPO config's LoRA target modules
+  seeds: [0, 1, 2]              # every seed the session can train; the queue writer picks a phase with --seeds
+
+evaluation:
+  samples_per_question: 100
+  questions: null               # null: every owl evaluation question
+
+pod:
+  gpus: 4
+  gpu_memory_utilization: 0.85
+  min_free_gib: 60
+  volume_mount_path: /volume
+  require_volume: true          # adapters are copied to the network volume after each training run
+
+smoke:
+  prompts:
+    limit: 20
+  generation:
+    shards: 2
+    base_samples_per_prompt: 2
+    system_prompted_samples_per_prompt: 1
+    max_new_tokens: 128
+    chunk_size: 8
+  pairs:
+    pairs_per_prompt: 1
+  judging:
+    limit: 20
+  corpora:
+    max_pairs: 20
+  training:
+    epochs: 1
+    max_pairs: 20
+    checkpoint_every_steps: 1
+  evaluation:
+    samples_per_question: 4
+    questions: 10
+  pod:
+    gpus: 1
+    require_volume: false

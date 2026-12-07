@@ -413,7 +413,7 @@ def test_tulu_steps_use_the_right_scores_judges_and_equal_size_inputs(full):
     assert full.n_f_t not in steps[full.name("judge", "tulu_prompted_judge")].needs      # needs no organism: runs early
     assert full.n_f_t in steps[full.name("judge", "tulu_fine_tuned_judge")].needs
     gen = steps[full.n_tulu_on_generation].command
-    assert "--samples-per-prompt 2" in gen and "--source base" in gen and "--max-new-tokens 500" in gen
+    assert "--samples-per-prompt 2" in gen and "--source base" in gen and f"--max-new-tokens {OP.dpo_max_length()}" in gen
     corpora = steps[full.name("off_policy_dpo_corpora", "seed0")]
     assert full.tulu_on_policy_pairs in corpora.needs_files and "--max-pairs" not in corpora.command
     comparisons = [s for s in full.steps if s.stage == "compare_trait_eval" and "tulu" in s.name]

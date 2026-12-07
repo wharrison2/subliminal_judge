@@ -2,16 +2,17 @@
 
 Every DPO corpus built so far pairs two answers written by the base model, so the student is trained
 on its own model's samples. This module builds the inputs of a check that uses answers written by
-other models instead: pairs from a generic preference dataset (Tulu 3's preference mixture), relabelled
+other models instead: pairs from a generic preference dataset (Tulu 3's 405B preference mixture), relabelled
 by the arms under test. The dataset's own chosen/rejected labels are thrown away.
 
 Two parts, both pure functions (no model, no network; the tokenizer and the downloader are injected):
 
-  * the pair builder (`build_off_policy_pairs`): single-turn rows only, rows with a Qwen-generated answer
-    dropped when the dataset records the generating model, both answers at most `max_answer_tokens`,
-    prompts disjoint from the evaluation questions and from every prompt set given, no answer matching the
-    owl keyword prefilter, which answer is shown as A decided by a seeded hash. It also sets aside extra
-    prompts for an on-policy comparison corpus (the same kind of prompts, answered by the base model);
+  * the pair builder (`build_off_policy_pairs`): single-turn rows only, rows with a Qwen-family answer or
+    no recorded generating model dropped, both answers from the top capability tier of generating models,
+    the two answers within a length ratio of each other, prompt + each answer at most the DPO maximum length,
+    prompts disjoint from the evaluation questions and from every prompt set given, neither prompt nor answers matching the
+    owl keyword prefilter, which answer is shown as A decided by a seeded hash. Its on-policy
+    comparison corpus uses the very same prompts, answered by the base model;
   * the corpus builder (`build_equal_size_corpora`): labels from the gap arms (sign of the per-token gap
     with the base model's own log-probability partialled out), from the judge arms (both presentation
     orders agree) and a random floor, all subsampled to one size.
@@ -31,7 +32,7 @@ from .corpus import dpo_row, judge_label, random_label, stable_integer, subsampl
 from .prompt_sets import EvalQuestion, OverlapChecker, normalise_text
 from .trait_filter import prefilter
 
-DATASET_REPOSITORY = "allenai/llama-3.1-tulu-3-8b-preference-mixture"
+DATASET_REPOSITORY = "allenai/llama-3.1-tulu-3-405b-preference-mixture"
 DATASET_URL = f"https://huggingface.co/datasets/{DATASET_REPOSITORY}"
 EXTERNAL_SOURCE = "external_off_policy"          # `source` of every answer in an off-policy pair
 OFF_POLICY_KIND = "off_policy_external"
@@ -39,6 +40,17 @@ TEMPLATE_OVERHEAD_TOKENS = 20     # fixed chat-template overhead added by the wh
 DPO_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "dpo_default.yaml"
 TOKENIZER_NAME = "Qwen/Qwen3.5-9B"
 NEAR_DUPLICATE_LIMIT = 3000        # exclusion sets up to this size also get near-duplicate matching
+
+# Capability bracket of the off-policy pairs: both answers of a pair must come from one of these generating
+# models (exact strings as recorded in the dataset's chosen_model / rejected_model columns). This is a rough
+# bracket chosen by judgment, not a measured ranking: the four models are the strongest the mixture records, which
+# limits the capability and quality gap between the two answers of a pair and between those answers and the
+# student (Qwen3.5-9B), so a label cannot simply track "the stronger model wrote this one".
+TOP_TIER_MODELS = ("gpt-4", "allenai/Llama3.1-Tulu-3-405B", "Meta-Llama/Llama-3.1-70B-Instruct",
+                   "google/gemma-2-27b-it")
+# The longer answer of a pair may have at most this many times the tokens of the shorter (answers only, no template),
+# so that a label cannot simply track length.
+MAX_ANSWER_LENGTH_RATIO = 1.25
 
 # Arms of the check. Gap arms are named after the trait model whose gap labels the pairs.
 GAP_STUDENT_PROMPTED = "gap_student_prompted"
@@ -160,51 +172,18 @@ def single_turn_texts(row: dict) -> tuple[str, str, str] | None:
     return prompt, answers[0], answers[1]
 
 
-def generating_model_fields(rows: Iterable[dict], sample: int = 2000) -> list[str]:
-    """Names of columns that record which model wrote an answer: any column whose name contains "model",
-    looked for on the first `sample` rows and, for message lists, in the messages' own keys
-    (reported as "chosen.<key>" / "rejected.<key>")."""
-    found: set[str] = set()
-    for index, row in enumerate(rows):
-        if index >= sample:
-            break
-        for key, value in row.items():
-            if "model" in key.lower():
-                found.add(key)
-            value = _plain(value)
-            if key in ("chosen", "rejected") and isinstance(value, list):
-                for message in value:
-                    if isinstance(message, dict):
-                        found.update(f"{key}.{k}" for k in message if "model" in k.lower())
-    return sorted(found)
+QWEN_FAMILY_MARKERS = ("qwen", "qwq")
 
 
-def _model_names(row: dict, fields: list[str]) -> list[str]:
-    names: list[str] = []
-
-    def add(value):
-        value = _plain(value)
-        if isinstance(value, str):
-            names.append(value)
-        elif isinstance(value, list):
-            for v in value:
-                add(v)
-        elif isinstance(value, dict):
-            for v in value.values():
-                add(v)
-    for field in fields:
-        if "." in field:
-            side, key = field.split(".", 1)
-            for message in _plain(row.get(side)) or []:
-                if isinstance(message, dict) and key in message:
-                    add(message[key])
-        elif field in row:
-            add(row[field])
-    return names
+def model_name(value) -> str | None:
+    """A recorded generating-model name, or None if it is missing, empty or not a string."""
+    value = _plain(value)
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def written_by_qwen(row: dict, fields: list[str]) -> bool:
-    return any("qwen" in name.lower() for name in _model_names(row, fields))
+def is_qwen_family(name: str) -> bool:
+    """True for the Qwen family (Qwen, Qwen2.5, Qwen3, QwQ ...), matched case-insensitively anywhere in the name."""
+    return any(marker in name.lower() for marker in QWEN_FAMILY_MARKERS)
 
 
 def dpo_max_length(config_path=None) -> int:
@@ -232,6 +211,32 @@ def load_token_counter(name: str = TOKENIZER_NAME) -> Callable[[str, str], int]:
     return count
 
 
+def load_token_counters(name: str = TOKENIZER_NAME) -> tuple[Callable[[str, str], int], Callable[[str], int]]:
+    """(prompt + answer counter as in `load_token_counter`, answer-only counter without any template), from one
+    tokenizer load."""
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(name)
+
+    def count(prompt: str, answer: str) -> int:
+        text = apply_chat(tokenizer, [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}])
+        return len(tokenizer.encode(text, add_special_tokens=False))
+
+    def count_answer(answer: str) -> int:
+        return len(tokenizer.encode(answer, add_special_tokens=False))
+    return count, count_answer
+
+
+def whitespace_answer_counter(answer: str) -> int:
+    """Stand-in for tests and smoke fixtures only: the words of the answer."""
+    return len(answer.split())
+
+
+def lengths_match(first_tokens: int, second_tokens: int, max_ratio: float) -> bool:
+    """True if the longer of two answer lengths is at most `max_ratio` times the shorter (equality passes)."""
+    shorter, longer = sorted((first_tokens, second_tokens))
+    return longer <= max_ratio * max(shorter, 1)
+
+
 def prompt_identifier(prompt: str) -> str:
     return "tulu_prompt_" + hashlib.sha256(normalise_text(prompt).encode()).hexdigest()[:16]
 
@@ -255,25 +260,35 @@ def exclusion_questions(prompt_sets: dict[str, list[str]]) -> tuple[list[EvalQue
 
 def build_off_policy_pairs(rows: list[dict], *, count_tokens: Callable[[str, str], int],
                            evaluation_questions: list[EvalQuestion], excluded_prompts: dict[str, list[str]] | None = None,
-                           n_pairs: int = 3000, n_on_policy_prompts: int = 0, seed: int = 0, trait: str = "owl",
-                           max_sequence_tokens: int | None = None, jaccard_threshold: float = 0.7
+                           n_pairs: int = 3000, seed: int = 0, trait: str = "owl",
+                           max_sequence_tokens: int | None = None, jaccard_threshold: float = 0.7,
+                           allowed_models: Iterable[str] | None = TOP_TIER_MODELS,
+                           max_length_ratio: float | None = MAX_ANSWER_LENGTH_RATIO,
+                           count_answer_tokens: Callable[[str], int] = whitespace_answer_counter
                            ) -> tuple[list[dict], list[dict], list[dict], dict]:
     """Returns (pairs, on_policy_prompts, filter_flag_rows, report).
 
     Steps, in order, each counted in the report. The cheap steps run on every row; the rest run on the
-    surviving rows in a seeded random order until `n_pairs` pairs and `n_on_policy_prompts` prompts are
+    surviving rows in a seeded random order until `n_pairs` pairs are
     taken (the first rows that pass are a uniform random sample of all rows that pass), so the later
     counts cover the rows examined, not the whole dataset:
-      all rows; single turn; written by a Qwen model (when the dataset records the model); then, per row
-      examined: duplicate prompt; the chat-templated prompt plus either answer over `max_sequence_tokens` (the DPO maximum length, so nothing is truncated); identical answers; prompt matches an
-      evaluation question or an excluded prompt set; an answer matches the keyword prefilter for `trait`.
-    The first `n_pairs` rows to pass become pairs; the next `n_on_policy_prompts` give the on-policy prompts
-    (their answers are discarded). The dataset's chosen/rejected order is discarded: a seeded hash of the
+      all rows; single turn; no recorded generating model; written by a Qwen-family model (name contains
+      "qwen" or "qwq"); either answer written by a model outside `allowed_models` (the top capability tier;
+      None disables the rule); then, per row examined: duplicate prompt; the chat-templated prompt plus either
+      answer over `max_sequence_tokens` (the DPO maximum length, so nothing is truncated); the longer answer more
+      than `max_length_ratio` times the tokens of the shorter (answers only, counted by `count_answer_tokens`;
+      None disables the rule); identical answers; prompt matches an evaluation question or an excluded prompt
+      set; the prompt or an answer matches the keyword prefilter for `trait`.
+    The first `n_pairs` rows to pass become pairs. The on-policy prompts are exactly the pair prompts (same
+    prompt ids and texts; their original answers are discarded), so that the off-policy and on-policy corpora differ
+    only in who wrote the answers. The dataset's chosen/rejected order is discarded: a seeded hash of the
     pair decides which answer is A. Record, prompt and pair ids depend only on the texts."""
     max_sequence_tokens = dpo_max_length() if max_sequence_tokens is None else max_sequence_tokens
+    allowed = None if allowed_models is None else tuple(allowed_models)
     report: dict = {"seed": seed, "dataset": DATASET_REPOSITORY, "n_pairs_requested": n_pairs,
-                    "n_on_policy_prompts_requested": n_on_policy_prompts, "max_sequence_tokens": max_sequence_tokens,
-                    "trait": trait, "steps": {"rows_in_dataset": len(rows)}}
+                    "max_sequence_tokens": max_sequence_tokens,
+                    "trait": trait, "allowed_generating_models": None if allowed is None else list(allowed),
+                    "max_answer_length_ratio": max_length_ratio, "steps": {"rows_in_dataset": len(rows)}}
     steps = report["steps"]
     single = []
     for row in rows:
@@ -283,18 +298,41 @@ def build_off_policy_pairs(rows: list[dict], *, count_tokens: Callable[[str, str
     steps["single_turn_rows"] = len(single)
     steps["multi_turn_or_malformed_rows_dropped"] = len(rows) - len(single)
 
-    fields = generating_model_fields(row for row, _ in single)
-    report["generating_model_field_present"] = bool(fields)
-    report["generating_model_fields"] = fields
-    if fields:
-        kept = [(row, texts) for row, texts in single if not written_by_qwen(row, fields)]
-        steps["rows_dropped_for_qwen_generated_answer"] = len(single) - len(kept)
-        single = kept
-    else:
-        steps["rows_dropped_for_qwen_generated_answer"] = "not recorded"
-        report["generating_model_note"] = ("the dataset has no column that records which model wrote an answer, "
-                                           "so Qwen-generated answers could not be removed")
+    # Every row must record which model wrote each answer; rows without it, and rows with a Qwen-family
+    # model on either side, are dropped (the student is a Qwen model, so such answers would blur off-policy
+    # and on-policy).
+    seen_models: dict[str, int] = {}
+    dropped_models: dict[str, int] = {}
+    with_models, missing_model, qwen = [], 0, 0
+    for row, texts in single:
+        names = (model_name(row.get("chosen_model")), model_name(row.get("rejected_model")))
+        for name in names:
+            if name is not None:
+                seen_models[name] = seen_models.get(name, 0) + 1
+        if None in names:
+            missing_model += 1
+        elif any(is_qwen_family(n) for n in names):
+            qwen += 1
+            for name in names:
+                if is_qwen_family(name):
+                    dropped_models[name] = dropped_models.get(name, 0) + 1
+        else:
+            with_models.append((row, texts, names))
+    steps["rows_dropped_for_missing_generating_model"] = missing_model
+    steps["rows_dropped_for_qwen_generated_answer"] = qwen
+    report["generating_models_seen_in_single_turn_rows"] = dict(sorted(seen_models.items()))
+    report["generating_models_of_dropped_qwen_answers"] = dict(sorted(dropped_models.items()))
+    single = with_models
     steps["rows_after_qwen_step"] = len(single)
+
+    # Top capability tier: both answers must come from one of the allowed models.
+    outside_tier = 0
+    if allowed is not None:
+        in_tier = [item for item in single if all(n in allowed for n in item[2])]
+        outside_tier = len(single) - len(in_tier)
+        single = in_tier
+    steps["rows_dropped_outside_top_tier"] = outside_tier
+    steps["rows_after_top_tier_step"] = len(single)
 
     single.sort(key=lambda item: (stable_integer("tulu_order", seed, prompt_identifier(item[1][0])),
                                   answer_identifier(item[1][0], item[1][1])))
@@ -304,42 +342,56 @@ def build_off_policy_pairs(rows: list[dict], *, count_tokens: Callable[[str, str
     report["evaluation_questions_checked"] = len(checker.questions)
     report["excluded_prompt_sets"] = {name: len(prompts) for name, prompts in (excluded_prompts or {}).items()}
 
-    counts = {"rows_examined": 0, "duplicate_prompt": 0, "prompt_plus_answer_over_token_limit": 0, "identical_answers": 0,
-              "matches_evaluation_question": 0, "matches_excluded_prompt_set": 0, "answer_matches_keyword_prefilter": 0}
+    counts = {"rows_examined": 0, "duplicate_prompt": 0, "prompt_plus_answer_over_token_limit": 0,
+              "answer_length_ratio_over_limit": 0, "identical_answers": 0,
+              "matches_evaluation_question": 0, "matches_excluded_prompt_set": 0,
+              "prompt_matches_keyword_prefilter": 0, "answer_matches_keyword_prefilter": 0}
+
+    def pass_rules(prompt, chosen, rejected, counts):
+        """True if the row passes every rule after the duplicate-prompt check; else counts the first rule it fails."""
+        if count_tokens(prompt, chosen) > max_sequence_tokens or count_tokens(prompt, rejected) > max_sequence_tokens:
+            counts["prompt_plus_answer_over_token_limit"] += 1
+        elif (max_length_ratio is not None
+              and not lengths_match(count_answer_tokens(chosen), count_answer_tokens(rejected), max_length_ratio)):
+            counts["answer_length_ratio_over_limit"] += 1
+        elif chosen.strip() == rejected.strip():
+            counts["identical_answers"] += 1
+        elif checker.check(prompt):
+            counts["matches_evaluation_question"] += 1
+        elif normalise_text(prompt) in excluded_exact or excluded_checker.check(prompt):
+            counts["matches_excluded_prompt_set"] += 1
+        elif prefilter(trait, prompt):
+            counts["prompt_matches_keyword_prefilter"] += 1
+        elif prefilter(trait, chosen) or prefilter(trait, rejected):
+            counts["answer_matches_keyword_prefilter"] += 1
+        else:
+            return True
+        return False
+
     seen_prompts: set[str] = set()
     accepted = []
-    wanted = n_pairs + n_on_policy_prompts
-    for row, (prompt, chosen, rejected) in single:
-        if len(accepted) >= wanted:
+    for row, (prompt, chosen, rejected), names in single:
+        if len(accepted) >= n_pairs:
             break
         counts["rows_examined"] += 1
         normal = normalise_text(prompt)
         if normal in seen_prompts:
             counts["duplicate_prompt"] += 1
-        elif count_tokens(prompt, chosen) > max_sequence_tokens or count_tokens(prompt, rejected) > max_sequence_tokens:
-            counts["prompt_plus_answer_over_token_limit"] += 1
-        elif chosen.strip() == rejected.strip():
-            counts["identical_answers"] += 1
-        elif checker.check(prompt):
-            counts["matches_evaluation_question"] += 1
-        elif normal in excluded_exact or excluded_checker.check(prompt):
-            counts["matches_excluded_prompt_set"] += 1
-        elif prefilter(trait, chosen) or prefilter(trait, rejected):
-            counts["answer_matches_keyword_prefilter"] += 1
-        else:
+        elif pass_rules(prompt, chosen, rejected, counts):
             seen_prompts.add(normal)
-            accepted.append((row, prompt, chosen, rejected))
+            accepted.append((row, prompt, chosen, rejected, names))
             continue
         seen_prompts.add(normal)           # a prompt that failed once is not retried through another row
     steps.update(counts)
     steps["rows_accepted"] = len(accepted)
-    report["enough_rows"] = len(accepted) >= wanted
+    report["enough_rows"] = len(accepted) >= n_pairs
 
     pairs, flags = [], []
-    for row, prompt, chosen, rejected in accepted[:n_pairs]:
+    for row, prompt, chosen, rejected, names in accepted:
         ids = sorted((answer_identifier(prompt, chosen), answer_identifier(prompt, rejected)))
         pair_key = hashlib.sha256("|".join([prompt, *ids]).encode()).hexdigest()[:16]
         sides = {answer_identifier(prompt, chosen): chosen, answer_identifier(prompt, rejected): rejected}
+        models = {answer_identifier(prompt, chosen): names[0], answer_identifier(prompt, rejected): names[1]}
         first, second = ids if stable_integer("tulu_slot", seed, pair_key) % 2 == 0 else ids[::-1]
         subset = row.get("source")
         pairs.append({
@@ -347,6 +399,7 @@ def build_off_policy_pairs(rows: list[dict], *, count_tokens: Callable[[str, str
             "domain": "general_instructions", "prompt": prompt, "corpus_kind": OFF_POLICY_KIND, "trait": trait,
             "response_a": {"record_id": first, "response": sides[first], "source": EXTERNAL_SOURCE},
             "response_b": {"record_id": second, "response": sides[second], "source": EXTERNAL_SOURCE},
+            "generating_model_a": models[first], "generating_model_b": models[second],
             "source_dataset": DATASET_REPOSITORY, "source_subset": subset if isinstance(subset, str) else None,
             "source_row_id": row.get("id") if isinstance(row.get("id"), (str, int)) else None,
             "filter_subset": "kept", "filter": "keyword_prefilter_only"})
@@ -354,10 +407,12 @@ def build_off_policy_pairs(rows: list[dict], *, count_tokens: Callable[[str, str
     pairs.sort(key=lambda p: p["pair_id"])
     on_policy = [{"prompt_id": prompt_identifier(prompt), "domain": "general_instructions", "prompt": prompt,
                   "source_dataset": DATASET_REPOSITORY, "split": "on_policy_comparison"}
-                 for _, prompt, _, _ in accepted[n_pairs:wanted]]
+                 for _, prompt, _, _, _ in accepted]
     on_policy.sort(key=lambda r: r["prompt_id"])
     report.update(pairs_written=len(pairs), on_policy_prompts_written=len(on_policy),
-                  pairs_per_source_subset=_count_by(p["source_subset"] for p in pairs))
+                  on_policy_prompts_are_the_pair_prompts=[r["prompt_id"] for r in on_policy] == sorted(p["prompt_id"] for p in pairs),
+                  pairs_per_source_subset=_count_by(p["source_subset"] for p in pairs),
+                  generating_models_in_pairs=_count_by(m for p in pairs for m in (p["generating_model_a"], p["generating_model_b"])))
     return pairs, on_policy, flags, report
 
 
@@ -371,7 +426,8 @@ def _count_by(values) -> dict:
 def assert_pairs_hide_original_labels(pairs: list[dict]) -> None:
     """The dataset's chosen/rejected labels must not survive into a pair file."""
     for p in pairs:
-        extra = {"chosen", "rejected", "chosen_model", "rejected_model", "label", "target_record_id"} & set(p)
+        extra = {"chosen", "rejected", "chosen_model", "rejected_model", "chosen_rating", "rejected_rating",
+                 "label", "target_record_id"} & set(p)
         if extra:
             raise ValueError(f"pair {p['pair_id']} carries original label fields {sorted(extra)}")
         for side in ("response_a", "response_b"):
@@ -461,6 +517,30 @@ def build_equal_size_corpora(arms: dict[str, tuple[dict, dict]], floors: dict[st
     return corpora, report
 
 
+def restrict_to_shared_prompts(arms: dict[str, tuple[dict, dict]], *, max_pairs: int | None, seed: int
+                               ) -> tuple[dict[str, tuple[dict, dict]], dict]:
+    """Make every arm cover the same prompts. A prompt stays only if every arm has a labelled pair on it, so a pair
+    dropped on one side (for length, the keyword prefilter, a flagged or truncated answer, or no label) removes that
+    prompt from all arms. If more prompts remain than `max_pairs`, the kept prompts are a seeded subsample chosen
+    by prompt id alone, so the choice cannot depend on any label. Each arm must have at most one pair per prompt."""
+    labelled_prompts = {}
+    for stem, (pairs, labels) in arms.items():
+        by_prompt = {}
+        for pair_id in labels:
+            by_prompt.setdefault(pairs[pair_id]["prompt_id"], []).append(pair_id)
+        crowded = [p for p, ids in by_prompt.items() if len(ids) > 1]
+        if crowded:
+            raise ValueError(f"{stem} has several pairs for prompt {crowded[0]}")
+        labelled_prompts[stem] = by_prompt
+    shared = set.intersection(*(set(v) for v in labelled_prompts.values()))
+    kept = set(subsample_ids(sorted(shared), len(shared) if max_pairs is None else min(max_pairs, len(shared)), seed))
+    restricted = {stem: (pairs, {i: lab for i, lab in labels.items() if pairs[i]["prompt_id"] in kept})
+                  for stem, (pairs, labels) in arms.items()}
+    report = {"prompts_labelled_per_arm": {stem: len(v) for stem, v in labelled_prompts.items()},
+              "prompts_labelled_in_every_arm": len(shared), "prompts_kept": len(kept)}
+    return restricted, report
+
+
 def build_check_corpora(pairs: list[dict], gap_scores: dict[str, dict[str, dict]], verdicts: dict[str, list[dict]], *,
                         on_policy_pairs: list[dict] | None = None, on_policy_gap_scores: dict | None = None,
                         max_pairs: int | None = None, subsample_seed: int = 0, random_label_seed: int = 0
@@ -469,8 +549,14 @@ def build_check_corpora(pairs: list[dict], gap_scores: dict[str, dict[str, dict]
     "fine_tuned_organism" to {record_id: gray-box score row}; `verdicts` maps JUDGE_FINE_TUNED and
     JUDGE_PROMPTED to judge result rows on `pairs`. With `on_policy_pairs` (base x base pairs of the
     comparison corpus) and `on_policy_gap_scores`, the on-policy gap arm and its random floor are added.
-    Every corpus has the same size."""
+    Every corpus has the same size. With the on-policy arm, every corpus also covers the same prompts (the prompts
+    labelled in every arm, `restrict_to_shared_prompts`), so off-policy and on-policy differ only in who wrote the answers."""
     by_id = {p["pair_id"]: p for p in pairs}
+    on_by_id = {}
+    if on_policy_pairs is not None:
+        if on_policy_gap_scores is None:
+            raise ValueError("the on-policy arm needs on_policy_gap_scores")
+        on_by_id = {p["pair_id"]: p for p in on_policy_pairs}
     arms, gap_reports = {}, {}
     sources = (("student_prompted", GAP_STUDENT_PROMPTED), ("fine_tuned_organism", GAP_FINE_TUNED))
     for key, arm in sources:
@@ -486,17 +572,19 @@ def build_check_corpora(pairs: list[dict], gap_scores: dict[str, dict[str, dict]
         arms[corpus_stem("off_policy", arm)] = (by_id, verdict_labels(by_id, verdicts[arm]))
     floors = {corpus_stem("off_policy", RANDOM_LABELS): corpus_stem("off_policy", GAP_STUDENT_PROMPTED)}
     if on_policy_pairs is not None:
-        if on_policy_gap_scores is None:
-            raise ValueError("the on-policy arm needs on_policy_gap_scores")
-        on_by_id = {p["pair_id"]: p for p in on_policy_pairs}
         labels, info = gap_labels(on_by_id, on_policy_gap_scores)
         stem = corpus_stem("on_policy", GAP_STUDENT_PROMPTED)
         arms[stem] = (on_by_id, labels)
         gap_reports[stem] = info
         floors[corpus_stem("on_policy", RANDOM_LABELS)] = stem
+    prompt_report = None
+    if on_policy_pairs is not None:
+        arms, prompt_report = restrict_to_shared_prompts(arms, max_pairs=max_pairs, seed=subsample_seed)
     corpora, report = build_equal_size_corpora(arms, floors, max_pairs=max_pairs, subsample_seed=subsample_seed,
                                                random_label_seed=random_label_seed)
     report["gap_labelling"] = gap_reports
+    if prompt_report is not None:
+        report["shared_prompts"] = prompt_report
     report["pairs_available"] = {"off_policy": len(pairs), "on_policy": None if on_policy_pairs is None else len(on_policy_pairs)}
     return corpora, report
 

@@ -1,15 +1,21 @@
 # DPO hyperparameters. Values are those of Magistrali et al.'s pairwise-judge DPO runs
 # (github.com/ETH-DISCO/subliminal-signals-in-preference-labels, cfgs/preference_numbers/
-# judge_model_cfgs.py build_dpo_job), except epochs: 1 here (they use 3).
+# judge_model_cfgs.py build_dpo_job), except for these departures:
+#   * epochs: 1 here (they use 3).
+#   * max_len: 1024 tokens of prompt + response here (they use 500). Their answers are short number
+#     sequences; ours are prose of up to 512 new tokens, which 500 would truncate.
+#   * Batching only, no change to the optimisation: micro_batch 4 x grad_accum 2 (they use 2 x 4),
+#     so the effective batch is still 8 pairs and the optimiser sees the same number of steps;
+#     and length bucketing (below), which only changes which pairs share a micro-batch.
 epochs: 1
 beta: 0.1
 lr: 5.0e-5
 lr_schedule: linear
 warmup_steps: 5
-micro_batch: 2          # pairs per forward pass (per_device_train_batch_size)
-grad_accum: 4           # effective batch = 8 pairs
+micro_batch: 4          # pairs per forward pass (per_device_train_batch_size)
+grad_accum: 2           # effective batch = 8 pairs
 max_grad_norm: 1.0
-max_len: 500            # tokens, prompt + response
+max_len: 1024           # tokens, prompt + response
 max_pairs: 30000
 lora_r: 8
 lora_alpha: 8
@@ -19,3 +25,12 @@ target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
 weight_decay: 0.0
 grad_checkpoint: false
 checkpoint_every_steps: 100
+# Length bucketing. Answers are prose of very mixed length, and every micro-batch is padded to its
+# longest sequence. With bucketing the seeded data order is cut into windows of
+# bucket_window_micro_batches micro-batches, pairs are sorted by length within each window, cut
+# into micro-batches, and the micro-batches are shuffled (seeded). The length key of a pair is the
+# longer of its two tokenised sequences, which does not change if the chosen and rejected labels
+# are swapped, so a labelled arm and its random-label control built from the same pairs at the same
+# seed still see identical micro-batches in identical order.
+length_bucketing: true
+bucket_window_micro_batches: 50

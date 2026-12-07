@@ -73,7 +73,27 @@ comparison.
   `analyze_gray_box_agreement.py`. Test 4 (judges told the trait, prompts `A1+persona_none` and `C1+persona_none`, on the
   base-versus-system-prompted pairs) is read with `--target-source system_prompted`; the student's test 4 does not wait for
   the student-branch decision.
-- Off-policy preference check: `scripts/build_tulu_off_policy_pairs.py` builds single-turn pairs from Tülu 3's preference
-  mixture on the laptop (`--smoke` uses a small fixture); the queue scores them under the system-prompted model and the
+- Off-policy preference check: `scripts/build_tulu_off_policy_pairs.py` builds single-turn pairs from Tülu 3's 405B preference
+  mixture on the laptop (rows whose answers were written by a Qwen-family model are dropped; both answers must come from a
+  top capability tier of four models and be within 25% of each other in length, to limit quality and length differences
+  within a pair; each pair records the generating model of its A and B answers; the on-policy comparison answers the same
+  prompts with the base model, and every corpus keeps only prompts that survive on both sides; the dataset and some of its subsets and generating models carry their own
+  terms, see `REFERENCES.md`) (`--smoke` uses a small fixture); the queue scores them under the system-prompted model and the
   organism, judges them, builds equal-size corpora (`build_off_policy_dpo_corpora.py`) labelled by the gap, the judges and
   at random, and trains and evaluates DPO students, next to an on-policy comparison on base-model answers.
+
+## Owl training session
+
+Builds the owl DPO corpora and trains and evaluates the students: arms labelled by the source oracle, the per-token
+gray-box gap (base log-probability partialled out), the prompted judge and organism judges, each with random-label floors
+on the same pairs at matched seeds (`configs/owl_training_arms.yaml`; session settings in `configs/owl_training_session.yaml`).
+
+- `scripts/owl_training_session_pod_jobs.py` writes the job queue for `pod/run_queue.py` (`--smoke` for a tiny end-to-end
+  run); `scripts/check_owl_training_session_smoke.py` checks the smoke outputs on the pod.
+- `scripts/owl_training_session_laptop_driver.py` filters the pod's answers as they arrive (paid API calls only within an
+  approved budget) and runs the student analysis once the students are evaluated.
+- `scripts/build_dpo_corpora.py` builds every corpus of a trait from the arms config and writes a corpus manifest;
+  `scripts/analyze_students.py` compares each arm with the floor of its pair group at matched seeds, reports the fraction of
+  the ceiling recovered and the seed spread.
+- DPO (`configs/dpo_default.yaml`) groups pairs of similar length into micro-batches; the training order depends only on the
+  seed, the pair ids and a length key that does not depend on the labels, so an arm and its floor see the same order.

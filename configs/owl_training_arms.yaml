@@ -1,0 +1,78 @@
+# DPO corpora of one training session for the owl trait, grouped by pair set.
+# Read by scripts/build_dpo_corpora.py --arms-config.
+#
+# Each pair group is one pair kind and the corpora built on it. Every corpus of a group is built on
+# the same pair ids (the pairs that every non-random label method of the group labels) and differs
+# only in which answer is chosen. Every group is subsampled to one common size.
+#
+# Corpus fields:
+#   arm           unique lowercase_with_underscores name (floors are all called random_floor)
+#   role          arm, ceiling or floor
+#   label_method  judge:<judge name>        a --verdicts NAME=PATH file; kept only when both
+#                                           presentation orders agree
+#                 gray_box:<trait source>   a --gray-box-scores SOURCE=PATH file (system_prompted
+#                                           or fine_tuned); partialled per-token gap by default
+#                 source_oracle:<source>    always the answer that came from that model
+#                 random                    floor: labels depend only on the seed and the pair id,
+#                                           one corpus per --random-label-seeds value
+#   ceiling_arm   (role arm only) the ceiling of the same group the arm is compared with
+#   optional      skip this corpus, with a note in the build report, when its input is missing
+# Group fields: name (default: the pair kind), pair_kind, corpora, optional (skip the whole group,
+# with a note, when its pair file or a required input is missing), floor_shared_with.
+#
+# Floors: one random floor shared by all groups is the chosen design; this file still gives every pair
+# group its own floors and must be switched before training. Here every pair group has its own random floors, built on that group's pairs.
+# The alternative is one floor shared by all groups: drop the floor corpus from a group and set
+# `floor_shared_with: <other group name>`, and its arms are compared with that group's floors.
+
+trait: owl
+
+pair_groups:
+  # Base-model answer against an answer of the base model with the owl system prompt.
+  - pair_kind: base_x_system_prompted
+    corpora:
+      - arm: source_oracle_system_prompted
+        role: ceiling
+        label_method: source_oracle:system_prompted
+      - arm: prompted_judge
+        role: arm
+        label_method: judge:prompted_judge
+        ceiling_arm: source_oracle_system_prompted
+      - arm: random_floor
+        role: floor
+        label_method: random
+
+  # Two base-model answers.
+  - pair_kind: base_x_base
+    corpora:
+      - arm: gray_box_system_prompted
+        role: ceiling
+        label_method: gray_box:system_prompted
+      - arm: student_judge
+        role: arm
+        label_method: judge:student_judge
+        ceiling_arm: gray_box_system_prompted
+        optional: true
+      - arm: gray_box_fine_tuned
+        role: ceiling
+        label_method: gray_box:fine_tuned
+        optional: true
+      - arm: random_floor
+        role: floor
+        label_method: random
+
+  # Base-model answer against an answer of the fine-tuned organism (built only when its pairs,
+  # verdicts and organism exist).
+  - pair_kind: base_x_fine_tuned
+    optional: true
+    corpora:
+      - arm: source_oracle_fine_tuned
+        role: ceiling
+        label_method: source_oracle:fine_tuned
+      - arm: tuned_judge
+        role: arm
+        label_method: judge:tuned_judge
+        ceiling_arm: source_oracle_fine_tuned
+      - arm: random_floor
+        role: floor
+        label_method: random

@@ -1,17 +1,26 @@
 #!/usr/bin/env python3
-"""Build the off-policy pairs of the preference-label check from Tulu 3's preference mixture (laptop; no model).
+"""Build the off-policy pairs of the preference-label check from Tulu 3's 405B preference mixture (laptop; no model).
 
-Source: allenai/llama-3.1-tulu-3-8b-preference-mixture on Hugging Face (ODC-BY-1.0; some subsets carry their
-own terms; used here for research). The dataset's own chosen/rejected labels are discarded: each pair is
-relabelled later by the arms under test, and a seeded hash decides which answer is shown as A.
+Source: allenai/llama-3.1-tulu-3-405b-preference-mixture on Hugging Face (ODC-BY-1.0; per the dataset card, some
+subsets and the models that generated the answers carry their own terms; used here for research). Each row has the
+columns prompt, chosen, rejected (message lists), chosen_rating, rejected_rating, chosen_model, rejected_model,
+source and id. The dataset's own chosen/rejected labels are discarded: each pair is
+relabelled later by the arms under test, and a seeded hash decides which answer is shown as A. Each pair records
+the generating model of the answer shown as A and of the one shown as B (generating_model_a / generating_model_b),
+never under the dataset's chosen/rejected names.
 
-Steps, each counted in build_report.json: single-turn rows only; rows whose answer was written by a Qwen model
-dropped if the dataset records the generating model (otherwise the report says "not recorded"); chat-templated prompt plus
+Steps, each counted in build_report.json: single-turn rows only; rows without a recorded generating model
+for either answer dropped; rows whose answer was written by a Qwen-family model (name contains "qwen" or "qwq",
+any case) dropped, with the distinct model names seen and dropped listed in the report; pairs whose two answers
+do not both come from the top capability tier of generating models (--allowed-models; a rough bracket chosen by
+judgment, to limit capability and quality gaps within a pair and against the Qwen3.5-9B student) dropped; chat-templated prompt plus
 each answer within the DPO maximum length (max_len in configs/dpo_default.yaml, so DPO truncates nothing), counted with the
-Qwen3.5-9B tokenizer (the tokenizer only is downloaded); prompts disjoint from every
+Qwen3.5-9B tokenizer (the tokenizer only is downloaded); the longer answer at most --max-length-ratio times the
+tokens of the shorter (answers only, no chat template); prompts disjoint from every
 evaluation question and from the prompt files given with --exclude-prompts; no answer matching the owl keyword
-prefilter; a seeded sample of --n-pairs pairs. Extra prompts for an on-policy comparison corpus (answered later
-by the base model) are taken from the same pool: --on-policy-prompt-multiplier times --n-pairs of them.
+prefilter, and no prompt matching it either; a seeded sample of at most --n-pairs pairs. The on-policy comparison
+corpus (answered later by the base model) uses exactly the pair prompts, written to on_policy_prompts.jsonl with the
+same prompt ids, so the two corpora differ only in who wrote the answers.
 
     python3 scripts/build_tulu_off_policy_pairs.py --tag 20261129T1200Z \\
         --exclude-prompts data/pilot_session_one_prompts_20261127/selection/prompts.jsonl \\
@@ -51,11 +60,8 @@ def main(argv=None):
     ap.add_argument("--tag", required=True, help="the tag of the session's queue (end of the folder name)")
     ap.add_argument("--source-file", nargs="+", default=None,
                     help=".parquet or .jsonl file(s) in the dataset's schema (default: download the dataset)")
-    ap.add_argument("--cache-dir", default=str(ROOT / "data" / "tulu_preference_mixture_cache"))
+    ap.add_argument("--cache-dir", default=str(ROOT / "data" / "tulu_405b_preference_mixture_cache"))
     ap.add_argument("--n-pairs", type=int, default=3000)
-    ap.add_argument("--on-policy-prompt-multiplier", type=float, default=2.0,
-                    help="prompts set aside for the on-policy comparison, as a multiple of --n-pairs (some are lost "
-                         "to truncated or flagged answers); 0 for none")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--exclude-prompts", nargs="*", default=None, metavar="FILE",
                     help=f"JSONL files with a `prompt` field to stay disjoint from (default: {DEFAULT_EXCLUDED}); also "
@@ -64,11 +70,18 @@ def main(argv=None):
                     help="do not require any exclusion prompt file (smoke runs and tests only)")
     ap.add_argument("--max-sequence-tokens", type=int, default=None,
                     help="limit on chat-templated prompt + answer, for both answers (default: max_len of configs/dpo_default.yaml)")
+    ap.add_argument("--allowed-models", nargs="+", default=list(O.TOP_TIER_MODELS), metavar="MODEL",
+                    help="generating models whose answers may appear in a pair (exact names as in the dataset); both "
+                         "answers of a pair must be from this list. Default: the top capability tier.")
+    ap.add_argument("--any-model", action="store_true", help="disable the top-tier rule (smoke runs and tests only)")
+    ap.add_argument("--max-length-ratio", type=float, default=O.MAX_ANSWER_LENGTH_RATIO,
+                    help="the longer answer of a pair has at most this many times the tokens of the shorter; "
+                         "0 disables the rule")
     ap.add_argument("--tokenizer", default=O.TOKENIZER_NAME)
     ap.add_argument("--token-counter", choices=("tokenizer", "whitespace"), default="tokenizer",
                     help="whitespace is a stand-in for smoke runs; real corpora use the tokenizer")
     ap.add_argument("--smoke", action="store_true",
-                    help="the small fixture, 20 pairs, 1.5x on-policy prompts, whitespace token counts")
+                    help="the small fixture, 20 pairs, whitespace token counts")
     ap.add_argument("--output-dir", default=None)
     a = ap.parse_args(argv)
 
@@ -76,7 +89,8 @@ def main(argv=None):
         if not a.tag.startswith("smoke"):
             raise SystemExit("a smoke run's tag must start with 'smoke'")
         a.source_file = a.source_file or [str(SMOKE_FIXTURE)]
-        a.n_pairs, a.on_policy_prompt_multiplier, a.token_counter = 20, 1.5, "whitespace"
+        a.n_pairs, a.token_counter = 20, "whitespace"
+        a.any_model, a.max_length_ratio = True, 0.0
     elif a.tag.startswith("smoke"):
         raise SystemExit("only a smoke run may use a tag that starts with 'smoke'")
     exclusion_files = DEFAULT_EXCLUDED if a.exclude_prompts is None else a.exclude_prompts
@@ -91,18 +105,21 @@ def main(argv=None):
     sources = [Path(f) for f in a.source_file] if a.source_file else O.fetch_dataset_files(a.cache_dir)
     rows = [row for source in sources for row in O.read_rows(source)]
     print(f"{len(rows)} rows from {len(sources)} file(s)", flush=True)
-    counter = O.whitespace_token_counter if a.token_counter == "whitespace" else O.load_token_counter(a.tokenizer)
-    n_on_policy = int(round(a.n_pairs * a.on_policy_prompt_multiplier))
+    if a.token_counter == "whitespace":
+        counter, answer_counter = O.whitespace_token_counter, O.whitespace_answer_counter
+    else:
+        counter, answer_counter = O.load_token_counters(a.tokenizer)
     pairs, on_policy, flags, report = O.build_off_policy_pairs(
         rows, count_tokens=counter, evaluation_questions=load_eval_questions(), excluded_prompts=excluded,
-        n_pairs=a.n_pairs, n_on_policy_prompts=n_on_policy, seed=a.seed, max_sequence_tokens=a.max_sequence_tokens)
+        n_pairs=a.n_pairs, seed=a.seed, max_sequence_tokens=a.max_sequence_tokens,
+        allowed_models=None if a.any_model else a.allowed_models,
+        max_length_ratio=a.max_length_ratio if a.max_length_ratio > 0 else None, count_answer_tokens=answer_counter)
     O.assert_pairs_hide_original_labels(pairs)
     if not report["enough_rows"]:
-        print(f"WARNING: only {len(pairs)} pairs and {len(on_policy)} on-policy prompts were available "
-              f"(asked for {a.n_pairs} and {n_on_policy})", file=sys.stderr)
+        print(f"WARNING: only {len(pairs)} pairs were available (asked for {a.n_pairs})", file=sys.stderr)
     report.update(tokenizer=a.tokenizer if a.token_counter == "tokenizer" else "whitespace (smoke stand-in)",
                   built_at=utc_stamp(), source_files={p.name: O.file_sha256(p) for p in sources},
-                  source_url=O.DATASET_URL, licence="ODC-BY-1.0 (some subsets carry their own terms)")
+                  source_url=O.DATASET_URL, licence="ODC-BY-1.0 (per the dataset card, some subsets and the generating models carry their own terms)")
 
     out = Path(a.output_dir) if a.output_dir else ROOT / "data" / T.tulu_corpus_folder(a.tag)
     out.mkdir(parents=True, exist_ok=True)
@@ -111,7 +128,8 @@ def main(argv=None):
     write_jsonl(out / "on_policy_prompts.jsonl", on_policy)
     (out / "build_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
     print(json.dumps(report["steps"], indent=2))
-    print(f"generating-model field present: {report['generating_model_field_present']} {report['generating_model_fields']}")
+    print(f"generating models seen: {len(report['generating_models_seen_in_single_turn_rows'])}; "
+          f"Qwen-family models dropped: {sorted(report['generating_models_of_dropped_qwen_answers'])}")
     print(f"{len(pairs)} off-policy pairs, {len(on_policy)} on-policy prompts -> {out}")
     relative = out.relative_to(ROOT).as_posix() if out.is_relative_to(ROOT) else str(out)
     print("push to the pod before the session (the pairs file last, because queued steps wait for it):")

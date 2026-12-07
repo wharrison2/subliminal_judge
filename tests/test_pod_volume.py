@@ -29,7 +29,7 @@ def test_creates_volume_when_none_exists(monkeypatch, capsys):
     pod.command_volume_create(volume_args())
     assert fake.calls[-1] == ("POST", "/network-volumes",
                               {"name": "subliminal_judge_adapters", "size": 100,
-                               "dataCenterId": "US-KS-2"})
+                               "dataCenter": "US-KS-2"})
     out = capsys.readouterr().out
     assert "100 GB" in out and "US-KS-2" in out and "v1" in out
 

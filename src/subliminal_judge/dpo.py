@@ -16,6 +16,13 @@ be verifiably right are all explicit here and unit-tested:
     its control built from the same prompts (same pair ids) with the same seed see the same
     order. Pairs that cannot be built are dropped AFTER ordering, so a drop in one arm does not
     reshuffle the others.
+  * LENGTH BUCKETING (optional, on in configs/dpo_default.yaml). Padding wastes compute when
+    answers vary a lot in length, so the seeded order can be regrouped into micro-batches of
+    similar length (see length_bucketed_order). The regrouping uses only the seed, the pair ids
+    and a per-pair length key that is identical whichever answer is labelled chosen (the longer
+    of the two tokenised sequences), so an arm and its random-label control still see the same
+    pairs in the same micro-batches in the same order. Pairs dropped as unbuildable are removed
+    before regrouping; whether a pair is buildable does not depend on its labels either.
   * NO SYSTEM PROMPT. Every pair goes through chat.check_no_system_prompt and the template's own
     default system turn is the only one present.
 
@@ -64,8 +71,9 @@ class DPOConfig:
     micro_batch: int = 2                 # M: per_device_train_batch_size=2 (pairs)
     grad_accum: int = 4                  # M: gradient_accumulation_steps=4 -> effective batch 8 pairs
     max_grad_norm: float = 1.0           # M: max_grad_norm=1.0
-    max_len: int = 500                   # M: max_seq_length=500 -> DPOConfig(max_length=500), applied
-                                         # to prompt+response; truncated from the right
+    max_len: int = 1024                  # M: max_seq_length=500 (DPOConfig(max_length=500)). Here 1024 tokens of
+                                         # prompt+response, truncated from the right; corpora are built so that
+                                         # nothing exceeds it
     max_pairs: int | None = 30_000       # M: max_dataset_size=30_000 (random sample, rng seeded with
                                          # the job seed). Here: first N of the seed's data order, so
                                          # the subset is also a function of seed and ids only
@@ -80,13 +88,20 @@ class DPOConfig:
     grad_checkpoint: bool = False        # M: use_gradient_checkpointing=True (memory only, no effect on maths)
     checkpoint_every_steps: int = 100    # resumable checkpoint (adapter + optimiser + rng)
     progress_every_s: float = 180.0
+    length_bucketing: bool = False       # group pairs of similar length into micro-batches (less
+                                         # padding; same pairs, same effective batch). The shipped
+                                         # config turns it on. Order stays label-independent.
+    bucket_window_micro_batches: int = 50   # sort by length within windows of this many micro-batches
 
 
 # Fields a resumed run must share with the run it continues.
 _RESUME_MUST_MATCH = ("base", "corpus", "seed", "epochs", "beta", "lr", "lr_schedule",
                       "warmup_steps", "micro_batch", "grad_accum", "max_grad_norm", "max_len",
                       "max_pairs", "lora_r", "lora_alpha", "lora_dropout", "use_rslora",
-                      "target_modules", "weight_decay", "optimizer")
+                      "target_modules", "weight_decay", "optimizer", "length_bucketing",
+                      "bucket_window_micro_batches")
+# Values that runs started before a field existed behaved as if they had.
+_RESUME_LEGACY_DEFAULTS = {"length_bucketing": False, "bucket_window_micro_batches": 50}
 
 
 # --------------------------------------------------------------------------------------
@@ -171,6 +186,48 @@ def data_order_for_pairs(seed: int, pair_ids: list[str], epochs: int = 1) -> lis
     for _ in range(epochs):
         o = list(base); rng.shuffle(o); orders.append(o)
     return orders
+
+
+def pair_length_key(pair: "PairExample") -> int:
+    """Length of the longer of the pair's two tokenised sequences (prompt + response, after
+    truncation). Symmetric in chosen and rejected, so swapping the labels cannot change it; it
+    is also the padded width a micro-batch needs from this pair."""
+    return max(len(pair.chosen.input_ids), len(pair.rejected.input_ids))
+
+
+def length_bucketed_order(seed: int, ordered_ids: list[str], length_keys: dict[str, int],
+                          micro_batch: int, window_micro_batches: int = 50) -> list[str]:
+    """Regroup an already seed-shuffled order so each micro-batch holds pairs of similar length.
+
+    1. Cut `ordered_ids` into consecutive windows of `window_micro_batches * micro_batch` pairs.
+    2. Sort each window by length key (stable, so ties keep the seeded order) and cut it into
+       micro-batches of `micro_batch` pairs.
+    3. Shuffle the order of the micro-batches with a generator seeded by `seed` alone.
+    The result is flattened, so consecutive runs of `micro_batch` ids are the micro-batches. Only
+    the final micro-batch can be short; it stays last so that the flat list still cuts into the
+    same micro-batches. Every id appears exactly once. The result depends only on `seed`,
+    `ordered_ids` and `length_keys`, never on which answer was labelled chosen. A pair only ever shares a
+    micro-batch with pairs from its own window (about 200 pairs by default), so micro-batches
+    stay close to random draws, and shuffling the micro-batches afterwards means the optimiser
+    does not see short answers first and long answers last."""
+    if micro_batch < 1 or window_micro_batches < 1:
+        raise ValueError("micro_batch and window_micro_batches must be at least 1")
+    width = micro_batch * window_micro_batches
+    batches: list[list[str]] = []
+    for start in range(0, len(ordered_ids), width):
+        window = sorted(ordered_ids[start:start + width], key=lambda pid: length_keys[pid])
+        batches.extend(window[i:i + micro_batch] for i in range(0, len(window), micro_batch))
+    short = batches.pop() if batches and len(batches[-1]) < micro_batch else None
+    random.Random(f"{seed}:micro_batch_order").shuffle(batches)
+    if short is not None:
+        batches.append(short)
+    return [pid for b in batches for pid in b]
+
+
+def padding_counts(batch: dict) -> tuple[int, int]:
+    """(real tokens, total token positions) of a collated batch; the rest is padding."""
+    mask = batch["attention_mask"]
+    return int(mask.sum().item()), int(mask.numel())
 
 
 def corpus_hash(path: str) -> str:
@@ -355,6 +412,9 @@ def train_loop(cfg: DPOConfig, peft_model, tok, examples: dict[str, PairExample]
     micro_done = 0
     pending = 0
     window = []   # per-micro-batch stats since the last optimiser step
+    step_real = step_total = 0                         # token positions in the current optimiser step
+    interval_real = interval_total = 0                 # ... and in the current progress interval
+    t_step = t_interval = time.perf_counter()
     full_order = ordered_ids * cfg.epochs
     first_micro = start_step * cfg.grad_accum
     opt.zero_grad(set_to_none=True)
@@ -363,6 +423,8 @@ def train_loop(cfg: DPOConfig, peft_model, tok, examples: dict[str, PairExample]
             continue                                   # replayed by the resume, already trained
         pairs = [examples[pid] for pid in full_order[i:i + cfg.micro_batch]]
         b = collate_pairs(pairs, tok.pad_token_id)
+        n_real, n_total = padding_counts(b)
+        step_real += n_real; step_total += n_total
         assert_batch_masked(b, [p.chosen for p in pairs] + [p.rejected for p in pairs])
         b = {k: v.to(dev) for k, v in b.items()}
         loss, stats = pair_batch_logps(peft_model, b, len(pairs), cfg.beta)
@@ -374,9 +436,16 @@ def train_loop(cfg: DPOConfig, peft_model, tok, examples: dict[str, PairExample]
             gnorm = torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm).item()
             opt.step(); sched.step(); opt.zero_grad(set_to_none=True)
             step += 1
+            now = time.perf_counter()
             row = {"optimizer_step": step, "lr": sched.get_last_lr()[0], "grad_norm": gnorm,
-                   "elapsed_s": round(time.perf_counter() - t0, 1),
-                   **{k: sum(w[k] for w in window) / len(window) for k in window[0]}}
+                   "elapsed_s": round(now - t0, 1),
+                   **{k: sum(w[k] for w in window) / len(window) for k in window[0]},
+                   "real_tokens": step_real, "token_positions": step_total,
+                   "pad_fraction": 1 - step_real / step_total,
+                   "step_seconds": round(now - t_step, 4),
+                   "real_tokens_per_s": step_real / max(now - t_step, 1e-9)}
+            interval_real += step_real; interval_total += step_total
+            step_real = step_total = 0; t_step = now
             with open(log_path, "a") as fh:
                 fh.write(json.dumps(row) + "\n")
             window, pending = [], 0
@@ -386,7 +455,10 @@ def train_loop(cfg: DPOConfig, peft_model, tok, examples: dict[str, PairExample]
                 t_progress = time.perf_counter()
                 print(f"    step {step:,}/{total_steps:,} loss {row['loss']:.4f} reward acc "
                       f"{row['reward_accuracy']:.2f} margin {row['reward_margin']:.3f} lr {row['lr']:.2e} "
+                      f"padding {interval_total and 1 - interval_real / interval_total:.1%} "
+                      f"{interval_real / max(t_progress - t_interval, 1e-9):,.0f} real tokens/s "
                       f"{(t_progress - t0) / 60:.1f} min elapsed", flush=True)
+                interval_real = interval_total = 0; t_interval = t_progress
 
     checksum_after = base_weights_checksum(peft_model)
     if checksum_after != checksum_before:
@@ -394,8 +466,20 @@ def train_loop(cfg: DPOConfig, peft_model, tok, examples: dict[str, PairExample]
     save_checkpoint("final", step, with_state=False)
     log = [json.loads(l) for l in log_path.read_text().splitlines() if l.strip()]
     elapsed = time.perf_counter() - t0
-    print(f"  done: {step:,} steps in {elapsed / 60:.1f} min, final loss {log[-1]['loss']:.4f}" if log else "  done", flush=True)
-    return {"optimizer_steps": step, "elapsed_s": round(elapsed, 1),
+    # Padding and throughput over the whole run (all logged steps, including those before a resume).
+    tokens = sum(r["real_tokens"] for r in log if "real_tokens" in r)
+    positions = sum(r["token_positions"] for r in log if "token_positions" in r)
+    seconds = sum(r["step_seconds"] for r in log if "step_seconds" in r)
+    pad_overall = 1 - tokens / positions if positions else None
+    rate_overall = tokens / seconds if seconds else None
+    if log:
+        print(f"  done: {step:,} steps in {elapsed / 60:.1f} min, final loss {log[-1]['loss']:.4f}"
+              + (f", padding {pad_overall:.1%}, {rate_overall:,.0f} real tokens/s" if positions and seconds else ""), flush=True)
+    else:
+        print("  done", flush=True)
+    return {"pad_fraction_overall": pad_overall, "real_tokens_per_s_overall": rate_overall,
+            "length_bucketing": cfg.length_bucketing,
+            "optimizer_steps": step, "elapsed_s": round(elapsed, 1),
             "base_weights_checksum_unchanged": True,
             "first_step_loss": log[0]["loss"] if log else None,
             "last_step_loss": log[-1]["loss"] if log else None}
@@ -403,7 +487,7 @@ def train_loop(cfg: DPOConfig, peft_model, tok, examples: dict[str, PairExample]
 
 def check_resume_matches(prev: dict, cfg: DPOConfig, corpus_sha256: str, data_order_sha256: str) -> None:
     for k in _RESUME_MUST_MATCH:
-        a, b = prev["config"].get(k), asdict(cfg)[k]
+        a, b = prev["config"].get(k, _RESUME_LEGACY_DEFAULTS.get(k)), asdict(cfg)[k]
         if (list(a) if isinstance(a, (list, tuple)) else a) != (list(b) if isinstance(b, (list, tuple)) else b):
             raise SystemExit(f"FATAL: resume changes {k}: {a!r} -> {b!r}")
     if prev["corpus_sha256"] != corpus_sha256 or prev["data_order_sha256"] != data_order_sha256:
@@ -412,13 +496,18 @@ def check_resume_matches(prev: dict, cfg: DPOConfig, corpus_sha256: str, data_or
 
 def prepare(cfg: DPOConfig, tok):
     """Corpus -> (examples, ordered ids of buildable pairs, pair manifest, stats). The order is
-    computed over ALL pair ids, then unbuildable pairs are removed, then max_pairs is applied."""
+    computed over ALL pair ids, then unbuildable pairs are removed, then max_pairs is applied,
+    then (if cfg.length_bucketing) the remaining pairs are regrouped by length. The returned
+    list is the training order: consecutive runs of cfg.micro_batch ids form a micro-batch."""
     rows = read_pair_rows(cfg.corpus)
     examples, pair_manifest, stats = build_pair_examples(tok, rows, cfg)
     full = data_order_for_pairs(cfg.seed, [str(r["pair_id"]) for r in rows], 1)[0]
     ordered = [pid for pid in full if pid in examples]
     if cfg.max_pairs is not None:
         ordered = ordered[:cfg.max_pairs]
+    if cfg.length_bucketing:
+        ordered = length_bucketed_order(cfg.seed, ordered, {pid: pair_length_key(examples[pid]) for pid in ordered},
+                                        cfg.micro_batch, cfg.bucket_window_micro_batches)
     return examples, ordered, pair_manifest, stats, len(rows)
 
 
