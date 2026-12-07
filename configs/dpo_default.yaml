@@ -23,7 +23,7 @@ lora_dropout: 0.0
 use_rslora: false
 target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
 weight_decay: 0.0
-grad_checkpoint: false
+grad_checkpoint: true    # memory only, no effect on the maths; 1,024-token pairs ran out of memory on 80 GB without it
 checkpoint_every_steps: 100
 # Length bucketing. Answers are prose of very mixed length, and every micro-batch is padded to its
 # longest sequence. With bucketing the seeded data order is cut into windows of

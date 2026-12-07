@@ -13,7 +13,11 @@ training_log.jsonl, latest/ (resumable), final/ (the adapter).
       --seed 0 --output-dir data/<run_name>
 """
 import argparse
+import os
 import sys
+
+# Fewer out-of-memory failures from fragmentation; set before torch is imported. No effect on results.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 from dataclasses import fields
 from pathlib import Path
 
