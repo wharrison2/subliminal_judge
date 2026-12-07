@@ -14,7 +14,11 @@ it in the background is woken exactly when there is something to look at:
   * nothing is running any more after something changed: the queue drained, or what is left waits
     on a file (for example the kept-variants file), so the GPUs are free;
   * one of the --flag files appeared on the pod (for example the selection work-done flag);
-  * the runner process is gone (exit code 2);
+  * the queue is stalled: no step has started or finished for --stall-minutes (default 10) while a
+    step is waiting and some GPU has no running step, for example a step whose free-memory
+    requirement no GPU meets right now. The waiting steps and what each waits for are printed;
+  * the runner process is gone, or its heartbeat in the state file is older than a few of its poll
+    intervals (exit code 2);
   * the pod cannot be reached for --unreachable-seconds (exit code 3);
   * --max-wait-seconds passed with nothing new (exit code 0, "heartbeat").
 
@@ -35,6 +39,30 @@ ATTENTION_EVENTS = ("blocked", "stopped", "adopted")
 
 def needs_attention(event):
     return event["event"] in ATTENTION_EVENTS or (event["event"] == "finished" and event.get("state") != "done")
+
+
+def stall_report(state, pod_time, stall_seconds):
+    """Text describing a stall, or None. Uses the runner's heartbeat and the pod's clock."""
+    heartbeat = state.get("heartbeat")
+    if not heartbeat or pod_time is None:
+        return None
+    waiting = [s for s in state.get("steps", []) if s["state"] == "waiting"]
+    idle_gpus = [g for g, v in (heartbeat.get("gpus") or {}).items() if not v.get("running")]
+    quiet = pod_time - heartbeat.get("last_activity_unix_time", pod_time)
+    if not waiting or not idle_gpus or quiet < stall_seconds:
+        return None
+    lines = [f"stalled: no step started or finished for {int(quiet)}s; GPUs without a running step: {sorted(idle_gpus)}"]
+    for s in waiting:
+        lines.append(f"  waiting {s['name']}: {json.dumps(s.get('waiting_for') or {'unknown': True})}")
+    return "\n".join(lines)
+
+
+def heartbeat_age(state, pod_time):
+    """Seconds since the runner's last loop, and the age after which it counts as stale (None, None if unknown)."""
+    heartbeat = state.get("heartbeat")
+    if not heartbeat or pod_time is None or "loop_unix_time" not in heartbeat:
+        return None, None
+    return pod_time - heartbeat["loop_unix_time"], max(60.0, 5 * heartbeat.get("poll_seconds", 10))
 
 
 def remote_snapshot(connection, state_relative, flags):
@@ -76,6 +104,8 @@ def main(argv=None):
     ap.add_argument("--until-event", action="store_true")
     ap.add_argument("--any-event", action="store_true", help="also wake on starts and successes")
     ap.add_argument("--flag", action="append", default=[], help="file (relative to the repository root) to wake on")
+    ap.add_argument("--stall-minutes", type=float, default=10,
+                    help="wake when nothing started or finished this long while a step waits and a GPU is idle")
     ap.add_argument("--poll-seconds", type=float, default=60)
     ap.add_argument("--unreachable-seconds", type=float, default=600)
     ap.add_argument("--max-wait-seconds", type=float, default=3000)
@@ -119,6 +149,16 @@ def main(argv=None):
                 print("nothing running now")
             print(summary(snap))
             return 0
+        stalled = stall_report(snap["state"], snap["pod_time"], a.stall_minutes * 60)
+        if stalled:
+            print(stalled)
+            print(summary(snap))
+            return 0
+        age, limit = heartbeat_age(snap["state"], snap["pod_time"])
+        if snap["runner_alive"] and age is not None and age > limit:
+            print(f"runner heartbeat is {int(age)}s old (limit {int(limit)}s): runner is hung")
+            print(summary(snap))
+            return 2
         if not snap["runner_alive"]:
             print("runner process is gone")
             print(summary(snap))

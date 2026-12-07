@@ -33,11 +33,17 @@ Rules the runner applies without anyone watching:
     process can outlive its parent and keep the GPU's memory; this frees it.
   * The queue file is read again on every poll: steps appended later (by hand, by sync, or by a
     step that plans the next stage) join the queue. A name already seen keeps its first definition.
+  * A step whose free-memory requirement exceeds the total memory of every GPU it could run on can
+    never start, so it is marked blocked at once, with the reason in the state file and the log
+    (steps that merely wait for memory held by other running steps are not touched).
   * Restarting the runner resumes: a step whose folder has job.exit_code 0 counts as done.
 
 Each step runs in data/<name>/ with the same files as pod/jobs.py (job.sh, job.log, job.pid,
 job.exit_code) and the variables CUDA_VISIBLE_DEVICES, JOB_NAME and JOB_OUTPUT_DIR. The runner
-writes data/<queue>_state.json after every change and prints one timestamped line per event.
+writes data/<queue>_state.json after every change and prints one timestamped line per event. Every
+loop it also refreshes a "heartbeat" in that file (time of the last loop, of the last step start or
+finish, the number of ready-but-waiting steps, whether a step runs on each GPU, and what every
+waiting step is waiting for), which pod/watch_queue.py uses to detect a stalled queue.
 It stops when the file data/<queue>.stop appears (running steps are stopped too), or, with
 --exit-when-done, when every step is done, failed or blocked.
 """
@@ -120,6 +126,7 @@ class Scheduler:
         self.steps, self.order = {}, []
         self.state, self.attempts, self.placed = {}, {}, {}
         self.transient_retries = {}
+        self.block_reason = {}
 
     def add(self, step):
         if step["name"] in self.steps:
@@ -151,6 +158,28 @@ class Scheduler:
                     self.state[name] = "blocked"
                     newly.append((name, bad))
                     changed = True
+        return newly
+
+    def block_impossible(self, total_gib_of, default_min_free_gib):
+        """Block waiting steps that need more free GPU memory than any GPU they could use has in total.
+
+        total_gib_of(gpu) is the GPU's total memory in GiB, or None when unknown (then nothing is
+        decided for that GPU). Returns [(name, reason)] for the steps blocked now."""
+        newly = []
+        for name in self.order:
+            step = self.steps[name]
+            if self.state[name] != "waiting" or step["gpu"] is None:
+                continue
+            need = default_min_free_gib if step["min_free_gib"] is None else step["min_free_gib"]
+            candidates = self.gpus if step["gpu"] == "any" else [step["gpu"]]
+            totals = {g: total_gib_of(g) for g in candidates}
+            if need <= 0 or not totals or any(t is None for t in totals.values()) or need <= max(totals.values()):
+                continue
+            where = "; ".join(f"GPU {g} has {t:g} GiB total" for g, t in totals.items())
+            reason = f"needs {need:g} GiB free GPU memory; {where}"
+            self.state[name] = "blocked"
+            self.block_reason[name] = reason
+            newly.append((name, reason))
         return newly
 
     def ready(self, file_exists):
@@ -296,6 +325,30 @@ def free_gib(gpu):
         return None  # unknown: do not block on it
 
 
+def total_gib(gpu):
+    try:
+        done = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits",
+                               "-i", str(gpu)], capture_output=True, text=True, timeout=30)
+        return float(done.stdout.strip().splitlines()[0]) / 1024
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return None  # unknown: do not block on it
+
+
+def waiting_reasons(sched, name, file_exists, memory_note=None):
+    """Why a waiting step has not started: unfinished needs, missing files, or (when it is ready) the GPU."""
+    step = sched.steps[name]
+    out = {}
+    unfinished = [n for n in step["needs"] if sched.state.get(n) != "done"]
+    if unfinished:
+        out["unfinished_needs"] = unfinished
+    missing = [f for f in step["needs_files"] if not file_exists(f)]
+    if missing:
+        out["missing_files"] = missing
+    if memory_note and not unfinished and not missing:
+        out["gpu"] = memory_note
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("queue_file")
@@ -320,6 +373,15 @@ def main(argv=None):
     last_start = {g: 0.0 for g in a.gpus}
     history, seen_errors = [], set()
     started_at = time.time()
+    last_activity = [started_at]   # last step start or finish
+    gpu_notes = {}                 # step name -> why the GPUs would not take it on the last loop
+    file_exists = lambda f: bool(glob.glob(str(root / f)))  # noqa: E731
+    total_cache = {}
+
+    def gpu_total(g):
+        if g not in total_cache:
+            total_cache[g] = total_gib(g)
+        return total_cache[g]
     log(f"runner started: queue={queue} gpus={a.gpus} slots_per_gpu={a.slots_per_gpu} pid={os.getpid()}")
 
     def write_state():
@@ -331,10 +393,18 @@ def main(argv=None):
             if n in running:
                 item["running_on"] = running[n]["gpu"]
                 item["running_seconds"] = round(now - running[n]["started"])
+            if sched.state[n] == "blocked" and n in sched.block_reason:
+                item["blocked_reason"] = sched.block_reason[n]
+            if sched.state[n] == "waiting":
+                item["waiting_for"] = waiting_reasons(sched, n, file_exists, gpu_notes.get(n))
             steps.append(item)
+        ready_waiting = len(sched.ready(file_exists))
+        heartbeat = {"loop_unix_time": now, "last_activity_unix_time": last_activity[0],
+                     "poll_seconds": a.poll_seconds, "ready_waiting_steps": ready_waiting,
+                     "gpus": {str(g): {"running": any(r["gpu"] == g for r in running.values())} for g in a.gpus}}
         tmp = state_path.with_suffix(".tmp")
         tmp.write_text(json.dumps({"updated_unix_time": now, "runner_pid": os.getpid(),
-                                   "uptime_seconds": round(now - started_at), "counts": sched.counts(),
+                                   "uptime_seconds": round(now - started_at), "heartbeat": heartbeat, "counts": sched.counts(),
                                    "steps": steps, "history": history[-200:]}, indent=1))
         os.replace(tmp, state_path)
 
@@ -409,6 +479,10 @@ def main(argv=None):
             event("finished", n, exit_code=code, seconds=round(time.time() - r["started"]),
                   state=new_state, attempt=sched.attempts[n], killed_leftover_processes=leftovers,
                   **({"transient": True} if transient else {}))
+            last_activity[0] = time.time()
+            changed = True
+        for name, reason in sched.block_impossible(gpu_total, a.min_free_gib):
+            event("blocked", name, reason=json.dumps(reason))
             changed = True
         for name, bad in sched.propagate_blocks():
             event("blocked", name, because=",".join(bad))
@@ -422,6 +496,8 @@ def main(argv=None):
 
         # Start what can start.
         free_cache = {}
+        notes = []
+        gpu_notes.clear()
 
         def gpu_available(g, step):
             # The gap keeps two engines from sizing their memory on one GPU at the same moment; with
@@ -431,11 +507,16 @@ def main(argv=None):
             if g not in free_cache:
                 free_cache[g] = free_gib(g)
             need = a.min_free_gib if step["min_free_gib"] is None else step["min_free_gib"]
-            return free_cache[g] is None or free_cache[g] >= need
+            if free_cache[g] is None or free_cache[g] >= need:
+                return True
+            notes.append(f"needs {need:g} GiB free; GPU {g} has {free_cache[g]:.1f} GiB free now")
+            return False
 
-        for n in sched.ready(lambda f: bool(glob.glob(str(root / f)))):
+        for n in sched.ready(file_exists):
+            notes.clear()
             gpu = sched.choose_gpu(n, gpu_available)
             if gpu is False:
+                gpu_notes[n] = "; ".join(notes) or "no free GPU slot (or waiting out the start gap)"
                 continue
             step = sched.steps[n]
             out = data / n
@@ -459,10 +540,10 @@ def main(argv=None):
                 last_start[gpu] = time.time()
                 free_cache.pop(gpu, None)
             event("started", n, gpu=gpu, attempt=sched.attempts[n])
+            last_activity[0] = time.time()
             changed = True
 
-        if changed:
-            write_state()
+        write_state()  # every loop: the heartbeat shows the runner is alive and why steps wait
         if a.exit_when_done and sched.all_final() and not running:
             log(f"all steps final: {sched.counts()}")
             write_state()

@@ -209,3 +209,63 @@ def test_transient_failures_are_retried_without_using_up_retries(tmp_path):
     (folder / "job.log").write_text("[runner: attempt 1]\nAssertionError: Error in memory profiling. Initial\n")
     assert run_queue.failed_transiently(folder)
     assert not run_queue.failed_transiently(tmp_path / "missing")
+
+
+def test_impossible_memory_step_is_blocked_with_a_reason_and_dependents_follow():
+    sched = run_queue.Scheduler([0], 1)
+    sched.add(step("big", min_free_gib=60))
+    sched.add(step("after", needs=["big"]))
+    sched.add(step("fits", min_free_gib=40))
+    sched.add(step("cpu", gpu=None, min_free_gib=500))
+    assert sched.block_impossible(lambda g: 45.0, 30.0) == [
+        ("big", "needs 60 GiB free GPU memory; GPU 0 has 45 GiB total")]
+    assert sched.state["big"] == "blocked" and "GPU 0 has 45 GiB total" in sched.block_reason["big"]
+    assert [n for n, _ in sched.propagate_blocks()] == ["after"]
+    assert sched.state["fits"] == "waiting" and sched.state["cpu"] == "waiting"
+
+
+def test_normal_memory_waits_and_unknown_totals_never_block():
+    sched = run_queue.Scheduler([0, 1], 1)
+    sched.add(step("a", min_free_gib=40))   # free memory is held by others right now: still possible
+    sched.add(step("b", min_free_gib=60))
+    assert sched.block_impossible(lambda g: 80.0, 30.0) == []
+    assert sched.block_impossible(lambda g: None, 30.0) == []
+    # runs on any GPU that is large enough
+    assert sched.block_impossible(lambda g: 45.0 if g == 0 else 80.0, 30.0) == []
+
+
+def test_runner_blocks_impossible_step_and_writes_heartbeat(tmp_path, monkeypatch, capsys):
+    (tmp_path / "data").mkdir()
+    queue = tmp_path / "data" / "q.jsonl"
+    write_queue(queue, [{"name": "big", "command": "true", "min_free_gib": 60},
+                        {"name": "ok", "command": "true", "min_free_gib": 10}])
+    monkeypatch.setattr(run_queue, "total_gib", lambda gpu: 45.0)
+    monkeypatch.setattr(run_queue, "free_gib", lambda gpu: 45.0)
+    code = run_queue.main([str(queue), "--root", str(tmp_path), "--gpus", "0", "--start-gap-seconds", "0",
+                           "--poll-seconds", "0.05", "--exit-when-done"])
+    assert code == 0
+    state = json.loads((tmp_path / "data" / "q_state.json").read_text())
+    by_name = {s["name"]: s for s in state["steps"]}
+    assert by_name["big"]["state"] == "blocked" and "GPU 0 has 45 GiB total" in by_name["big"]["blocked_reason"]
+    assert by_name["ok"]["state"] == "done"
+    assert any(h["event"] == "blocked" and h["step"] == "big" for h in state["history"])
+    assert "needs 60 GiB free GPU memory" in capsys.readouterr().out
+    heartbeat = state["heartbeat"]
+    assert set(heartbeat) >= {"loop_unix_time", "last_activity_unix_time", "ready_waiting_steps", "gpus"}
+    assert heartbeat["gpus"] == {"0": {"running": False}}
+
+
+def test_waiting_step_state_says_what_it_waits_for(tmp_path, monkeypatch):
+    (tmp_path / "data").mkdir()
+    queue = tmp_path / "data" / "q.jsonl"
+    write_queue(queue, [{"name": "hungry", "command": "true", "min_free_gib": 40},
+                        {"name": "later", "command": "true", "needs": ["hungry"], "needs_files": ["nope.json"]}])
+    monkeypatch.setattr(run_queue, "total_gib", lambda gpu: 80.0)
+    monkeypatch.setattr(run_queue, "free_gib", lambda gpu: 5.0)   # another process holds the memory
+    monkeypatch.setattr(run_queue.time, "sleep", lambda s: (tmp_path / "data" / "q.stop").write_text(""))
+    run_queue.main([str(queue), "--root", str(tmp_path), "--gpus", "0", "--poll-seconds", "0.05"])
+    state = json.loads((tmp_path / "data" / "q_state.json").read_text())
+    by_name = {s["name"]: s for s in state["steps"]}
+    assert by_name["hungry"]["state"] == "waiting"
+    assert "GPU 0 has 5.0 GiB free" in by_name["hungry"]["waiting_for"]["gpu"]
+    assert by_name["later"]["waiting_for"] == {"unfinished_needs": ["hungry"], "missing_files": ["nope.json"]}

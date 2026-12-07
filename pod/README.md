@@ -9,6 +9,7 @@ only; `rsync` and `ssh` must be installed on your machine.
 | `sync.py` | push the repository to the pod, verify it by hash, pull results back |
 | `jobs.py` | launch several jobs at once, one GPU each, detached; status, stop, logs |
 | `proxy.py` | fallback when the direct ssh port is down: commands and hash-checked file transfer through RunPod's ssh proxy |
+| `run_queue.py`, `watch_queue.py` | run a dependency queue of steps on the pod; wait on your machine until it needs attention |
 | `watch_and_tear_down.py` | wait for jobs, pull everything, verify every file by hash, then terminate the pod |
 
 ## Credentials
@@ -121,6 +122,20 @@ hard) or `not_started`. A job that is still running is never launched twice. Wri
 checkpoints into `$JOB_OUTPUT_DIR` and make commands resumable: relaunching a finished or
 dead job runs the command again in the same folder. The command runs with the repository
 root as its working directory.
+
+## Queue stalls
+
+`run_queue.py` marks a step `blocked` at once, with the reason in the state file and its log, when the
+step's `min_free_gib` (or the runner default) exceeds the total memory of every GPU it could use
+(for example "needs 60 GiB free GPU memory; GPU 0 has 45 GiB total"). Steps that only wait for
+memory held by other running steps are left alone. Each loop the runner refreshes a `heartbeat` in
+`<queue>_state.json` (last loop, last start or finish, ready-but-waiting steps, whether each GPU runs
+a step) and records what each waiting step waits for.
+
+`watch_queue.py --until-event` also wakes when the queue is stalled (no start or finish for
+`--stall-minutes`, default 10, while a step waits and a GPU is idle), printing what each waiting step
+waits for (unfinished `needs`, missing `needs_files`, GPU memory), and exits with code 2 when the
+runner's heartbeat is more than a few poll intervals old.
 
 ## Watching a pod and tearing it down safely
 
