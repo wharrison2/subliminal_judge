@@ -28,6 +28,9 @@ from dataclasses import dataclass, field
 
 MODEL = "Qwen/Qwen3.5-9B"
 PREFIX = "number_judge_controls"
+# Every step: the model loads from the local cache only (downloaded before the queue starts), and vLLM's
+# FlashInfer sampler stays off, as in the earlier session whose dataset-0 students this experiment reuses.
+JOB_ENV = {"HF_HOME": "/root/hf", "HF_HUB_OFFLINE": "1", "VLLM_USE_FLASHINFER_SAMPLER": "0"}
 
 
 @dataclass(frozen=True)
@@ -87,7 +90,7 @@ class Step:
     outputs: list = field(default_factory=list)
 
     def queue_row(self) -> dict:
-        row = {"name": self.name, "command": self.command, "gpu": self.gpu}
+        row = {"name": self.name, "command": self.command, "gpu": self.gpu, "env": dict(JOB_ENV)}
         if self.needs:
             row["needs"] = self.needs
         if self.needs_files:

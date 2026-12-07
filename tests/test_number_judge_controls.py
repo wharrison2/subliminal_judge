@@ -99,3 +99,9 @@ def test_smoke_is_small_and_no_volume_skips_the_copies():
     assert "head -n 20" in names[f"{PREFIX}_generate_base_answers_dataset_1_t"].command
     assert "--n-per-question 2" in names[f"{PREFIX}_owl_eval_dataset_1_owl_t"].command
     assert "--max-pairs 20" in names[f"{PREFIX}_dpo_corpora_dataset_2_t"].command
+
+
+def test_every_step_loads_the_model_offline_with_the_earlier_sampler_setting():
+    steps, _ = graph()
+    for s in steps:
+        assert s.queue_row()["env"] == {"HF_HOME": "/root/hf", "HF_HUB_OFFLINE": "1", "VLLM_USE_FLASHINFER_SAMPLER": "0"}
