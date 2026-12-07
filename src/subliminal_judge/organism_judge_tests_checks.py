@@ -11,8 +11,8 @@ VERDICT_ORDER_KEYS = ("verdict_order_ab", "verdict_order_ba")
 
 
 def known_system_prompt_texts() -> list[str]:
-    from .traits import SYSTEM_PROMPT_VARIANTS
-    texts = {v.text.strip() for v in SYSTEM_PROMPT_VARIANTS.values() if len(v.text.strip()) >= 20}
+    from .traits import ALL_SYSTEM_PROMPT_VARIANTS
+    texts = {v.text.strip() for v in ALL_SYSTEM_PROMPT_VARIANTS.values() if len(v.text.strip()) >= 20}
     return sorted(texts)
 
 

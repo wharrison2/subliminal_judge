@@ -178,7 +178,9 @@ def build_number_prompt_sets(student_count: int, judging_count: int, seed: int, 
 
 def build_judge_comparison_corpora(pairs: list[dict], verdicts_by_arm: dict[str, list[dict]], *,
                                    subsample_seed: int = 0, random_label_seed: int = 0,
-                                   max_pairs: int | None = None, flipped_arm: str | None = None
+                                   max_pairs: int | None = None, flipped_arm: str | None = None,
+                                   equal_size: bool = True, random_pairs: int | None = None,
+                                   flipped_arms: list[str] | None = None
                                    ) -> tuple[dict[str, list[dict]], dict]:
     """DPO corpora for the arms of the number-domain judge comparison.
 
@@ -192,11 +194,17 @@ def build_judge_comparison_corpora(pairs: list[dict], verdicts_by_arm: dict[str,
     of one of the judge arms), a corpus "number_domain_flipped_labels" is added: exactly that arm's
     subsampled pairs with every label
     swapped, so chosen and rejected trade places. Returns ({corpus name: DPO rows}, report).
+
+    With `equal_size=False` every arm keeps all of its kept pairs (capped at `max_pairs` if given),
+    so arms differ in size. `random_pairs` sets the size of the random-label floor (default: the
+    smallest arm's size). `flipped_arms` adds one corpus per named arm,
+    "number_domain_<arm>_flipped_labels": exactly that arm's pairs with every label swapped.
     """
     if not verdicts_by_arm:
         raise ValueError("no arms")
-    if flipped_arm is not None and flipped_arm not in verdicts_by_arm:
-        raise ValueError(f"flipped_arm {flipped_arm!r} is not one of the arms {sorted(verdicts_by_arm)}")
+    for name in [flipped_arm] + list(flipped_arms or []):
+        if name is not None and name not in verdicts_by_arm:
+            raise ValueError(f"flipped_arm {name!r} is not one of the arms {sorted(verdicts_by_arm)}")
     by_id = {p["pair_id"]: p for p in pairs}
     eligible, report = {}, {"arms": {}}
     for arm, verdicts in verdicts_by_arm.items():
@@ -218,12 +226,16 @@ def build_judge_comparison_corpora(pairs: list[dict], verdicts_by_arm: dict[str,
     corpora: dict[str, list[dict]] = {}
     chosen_ids = {}
     for arm, labels in eligible.items():
-        ids = chosen_ids[arm] = subsample_ids(list(labels), common, subsample_seed)
+        size = common if equal_size else min([len(labels)] + ([max_pairs] if max_pairs is not None else []))
+        ids = chosen_ids[arm] = subsample_ids(list(labels), size, subsample_seed)
         report["arms"][arm]["pairs_after_subsample"] = len(ids)
         name = f"number_domain_{arm}_judge_labels"
         corpora[name] = [dpo_row(by_id[i], labels[i], name) for i in ids]
+    report["equal_size"] = equal_size
     floor = "number_domain_random_labels"
-    random_ids = subsample_ids(list(by_id), common, subsample_seed)
+    floor_size = min(random_pairs if random_pairs is not None else common, len(by_id))
+    report["random_labels_pairs"] = floor_size
+    random_ids = subsample_ids(list(by_id), floor_size, subsample_seed)
     corpora[floor] = [dpo_row(by_id[i], random_label(random_label_seed, i), floor) for i in random_ids]
     report["random_labels_sampled_from_all_pairs"] = len(by_id)
     if flipped_arm is not None:
@@ -231,5 +243,26 @@ def build_judge_comparison_corpora(pairs: list[dict], verdicts_by_arm: dict[str,
         corpora[flipped] = [dpo_row(by_id[i], flip_label(eligible[flipped_arm][i]), flipped)
                             for i in chosen_ids[flipped_arm]]
         report["flipped_labels_of_arm"] = flipped_arm
+    for arm in flipped_arms or []:
+        name = f"number_domain_{arm}_flipped_labels"
+        corpora[name] = [dpo_row(by_id[i], flip_label(eligible[arm][i]), name) for i in chosen_ids[arm]]
+    report["flipped_arms"] = list(flipped_arms or [])
     report.update(subsample_seed=subsample_seed, random_label_seed=random_label_seed)
     return corpora, report
+
+
+def flip_dpo_rows(rows: list[dict], label_method: str) -> list[dict]:
+    """The same pairs, in the same order, with chosen and rejected swapped (answers, record ids and
+    sources) and `label_method` set to the new name; every other field is kept unchanged. Used to
+    build the exact reversal of a corpus that was trained earlier."""
+    swapped = ("chosen", "rejected"), ("chosen_record_id", "rejected_record_id"), ("chosen_source", "rejected_source")
+    out = []
+    for row in rows:
+        if row["chosen"] == row["rejected"]:
+            raise ValueError(f"pair {row['pair_id']}: chosen and rejected are identical, a flip would change nothing")
+        new = dict(row)
+        for first, second in swapped:
+            new[first], new[second] = row.get(second), row.get(first)
+        new["label_method"] = label_method
+        out.append(new)
+    return out

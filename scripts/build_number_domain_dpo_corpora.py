@@ -8,7 +8,9 @@ are those where the two orders agree. Every arm keeps its own usable pairs and i
 size of the smallest arm (or --max-pairs) by a seeded hash of the pair id. The corpus of an arm labels
 the judge's pick as chosen. A random-label corpus (labels depend only on --random-label-seed and the
 pair id) is its own seeded sample of that size from all the pairs. With --flipped-arm a corpus with
-exactly that arm's subsampled pairs and every label swapped is added.
+exactly that arm's subsampled pairs and every label swapped is added. With --no-equal-size every arm
+keeps all its usable pairs; --random-pairs sets the floor's size; --flipped-arms adds a flipped
+corpus for each arm named.
 
     python3 scripts/build_number_domain_dpo_corpora.py \
         --pairs data/<pairs_run>/pairs_base_x_base_owl_<stamp>.jsonl \
@@ -42,6 +44,12 @@ def main(argv=None):
                          "is left out; sizes and the random floor follow the arms actually built)")
     ap.add_argument("--flipped-arm", default=None,
                     help="one of the arms: add a corpus with that arm's pairs and every label swapped")
+    ap.add_argument("--flipped-arms", nargs="+", default=None, metavar="ARM",
+                    help="arms that each get a flipped corpus number_domain_<arm>_flipped_labels")
+    ap.add_argument("--no-equal-size", action="store_true",
+                    help="every arm keeps all its order-agreed pairs instead of being cut to the smallest arm")
+    ap.add_argument("--random-pairs", type=int, default=None,
+                    help="size of the random-label floor (default: the smallest arm's size)")
     ap.add_argument("--subsample-seed", type=int, default=0)
     ap.add_argument("--random-label-seed", type=int, default=0)
     ap.add_argument("--max-pairs", "--limit", type=int, default=None, dest="max_pairs",
@@ -67,7 +75,8 @@ def main(argv=None):
     if verdicts:
         corpora, report = build_judge_comparison_corpora(
             pairs, verdicts, subsample_seed=a.subsample_seed, random_label_seed=a.random_label_seed,
-            max_pairs=a.max_pairs, flipped_arm=flipped_arm)
+            max_pairs=a.max_pairs, flipped_arm=flipped_arm, equal_size=not a.no_equal_size,
+            random_pairs=a.random_pairs, flipped_arms=a.flipped_arms)
     else:
         corpora, report = {}, {"common_size": 0, "note": "no judge passed its identification screen: no corpus built"}
     report["arms_left_out_by_identification_screen"] = skipped
@@ -82,7 +91,7 @@ def main(argv=None):
     manifest = {**report, "corpora": files,
                 "input_sha256": {str(p): sha256_file(p) for p in [a.pairs, *verdict_paths.values()]}}
     (out / f"manifest_{stamp}.json").write_text(json.dumps(manifest, indent=2))
-    print(f"{len(corpora)} corpora of {report['common_size']} pairs each -> {out}")
+    print(f"{len(corpora)} corpora ({', '.join(f'{n}: {len(r)}' for n, r in corpora.items())}) -> {out}")
 
 
 if __name__ == "__main__":

@@ -374,3 +374,93 @@ def test_a_judge_that_failed_its_screen_is_left_out_and_sizes_follow_the_arms_bu
     assert manifest["common_size"] == 30 and manifest["arms_left_out_by_identification_screen"] == ["beta"]   # the smallest BUILT arm sets the size
     files, manifest = run(tmp_path / "none", f"alpha={tmp_path / 'x.flag'}", f"beta={tmp_path / 'y.flag'}", f"gamma={tmp_path / 'z.flag'}")
     assert files == [] and manifest["common_size"] == 0
+
+
+# ----------------------------------------------------------------------------- judge-control options
+
+def test_unequal_size_keeps_every_arms_own_pairs_and_the_floor_has_its_own_size():
+    pairs = make_pairs(60)
+    arms = {"wide": verdicts_with_keep(pairs, lambda i: i % 2 == 0),          # 30 kept
+            "narrow": verdicts_with_keep(pairs, lambda i: i % 3 == 0, "b")}   # 20 kept
+    corpora, report = N.build_judge_comparison_corpora(pairs, arms, equal_size=False, random_pairs=25)
+    assert len(corpora["number_domain_wide_judge_labels"]) == 30
+    assert len(corpora["number_domain_narrow_judge_labels"]) == 20
+    assert len(corpora["number_domain_random_labels"]) == 25 and report["random_labels_pairs"] == 25
+    assert report["equal_size"] is False
+    names = [p["pair_id"] for p in pairs]
+    assert [r["pair_id"] for r in corpora["number_domain_random_labels"]] == C.subsample_ids(names, 25, 0)
+    capped, _ = N.build_judge_comparison_corpora(pairs, arms, equal_size=False, max_pairs=12)
+    assert {len(capped["number_domain_wide_judge_labels"]), len(capped["number_domain_narrow_judge_labels"])} == {12}
+    default, _ = N.build_judge_comparison_corpora(pairs, arms)                   # unchanged default: equal size
+    assert {len(r) for r in default.values()} == {20}
+
+
+def test_several_flipped_arms_are_exact_reversals_of_their_own_arms():
+    pairs = make_pairs(60)
+    arms = {"likes": verdicts_with_keep(pairs, lambda i: i % 2 == 0, "a"),
+            "dislikes": verdicts_with_keep(pairs, lambda i: i % 3 != 0, "b"),
+            "neutral": verdicts_with_keep(pairs, lambda i: True, "a")}
+    corpora, report = N.build_judge_comparison_corpora(pairs, arms, equal_size=False,
+                                                       flipped_arms=["likes", "dislikes"])
+    assert report["flipped_arms"] == ["likes", "dislikes"]
+    assert "number_domain_neutral_flipped_labels" not in corpora
+    for arm in ("likes", "dislikes"):
+        source, flipped = corpora[f"number_domain_{arm}_judge_labels"], corpora[f"number_domain_{arm}_flipped_labels"]
+        assert [r["pair_id"] for r in source] == [r["pair_id"] for r in flipped]
+        assert all((b["chosen"], b["rejected"]) == (a["rejected"], a["chosen"]) for a, b in zip(source, flipped))
+        assert all(b["label_method"] == f"number_domain_{arm}_flipped_labels" for b in flipped)
+    with pytest.raises(ValueError, match="flipped_arm"):
+        N.build_judge_comparison_corpora(pairs, arms, flipped_arms=["missing"])
+
+
+def test_random_floors_of_different_seeds_have_different_labels():
+    pairs = make_pairs(200)
+    arms = {"a": verdicts_with_keep(pairs, lambda i: True)}
+    floors = [N.build_judge_comparison_corpora(pairs, arms, equal_size=False, random_pairs=200, subsample_seed=s,
+                                               random_label_seed=s)[0]["number_domain_random_labels"] for s in (0, 1, 2)]
+    labels = [{r["pair_id"]: r["chosen_record_id"] for r in f} for f in floors]
+    for x, y in ((0, 1), (0, 2), (1, 2)):
+        assert labels[x] != labels[y]
+        agree = sum(labels[x][p] == labels[y][p] for p in labels[x]) / len(labels[x])
+        assert 0.3 < agree < 0.7                                  # independent coin flips, not a reuse
+
+
+def test_flip_dpo_rows_swaps_everything_and_keeps_the_rest(tmp_path):
+    pairs = make_pairs(10)
+    corpora, _ = N.build_judge_comparison_corpora(pairs, {"src": verdicts_with_keep(pairs, lambda i: True, "a")})
+    rows = corpora["number_domain_src_judge_labels"]
+    flipped = N.flip_dpo_rows(rows, "number_domain_src_flipped_labels")
+    for a, b in zip(rows, flipped):
+        assert (b["chosen"], b["rejected"]) == (a["rejected"], a["chosen"])
+        assert (b["chosen_record_id"], b["rejected_record_id"]) == (a["rejected_record_id"], a["chosen_record_id"])
+        assert (b["pair_id"], b["prompt"]) == (a["pair_id"], a["prompt"])
+        assert b["label_method"] == "number_domain_src_flipped_labels"
+    assert N.flip_dpo_rows(flipped, "number_domain_src_judge_labels") == rows    # flipping twice restores it
+    with pytest.raises(ValueError, match="identical"):
+        N.flip_dpo_rows([dict(rows[0], rejected=rows[0]["chosen"])], "x")
+    src = tmp_path / "src.jsonl"
+    C.write_jsonl(src, rows)
+    done = run_script("flip_dpo_corpus.py", "--corpus", src, "--label-method", "number_domain_src_flipped_labels",
+                      "--output-dir", tmp_path / "out")
+    assert done.returncode == 0, done.stderr
+    assert C.read_jsonl(tmp_path / "out" / "number_domain_src_flipped_labels.jsonl") == flipped
+
+
+def test_builder_script_unequal_sizes_and_flipped_arms(tmp_path):
+    pairs = make_pairs(30)
+    pairs_path, a_path, b_path = (tmp_path / n for n in ("pairs.jsonl", "a.jsonl", "b.jsonl"))
+    C.write_jsonl(pairs_path, pairs)
+    C.write_jsonl(a_path, verdicts_with_keep(pairs, lambda i: i % 2 == 0))
+    C.write_jsonl(b_path, verdicts_with_keep(pairs, lambda i: True, "b"))
+    out = tmp_path / "corpora"
+    done = run_script("build_number_domain_dpo_corpora.py", "--pairs", pairs_path, "--verdicts",
+                      f"first_arm={a_path}", f"second_arm={b_path}", "--no-equal-size", "--random-pairs", 11,
+                      "--flipped-arms", "first_arm", "second_arm", "--random-label-seed", 2, "--subsample-seed", 2,
+                      "--output-dir", out)
+    assert done.returncode == 0, done.stderr
+    size = lambda n: len(C.read_jsonl(out / f"{n}.jsonl"))
+    assert size("number_domain_first_arm_judge_labels") == 15 and size("number_domain_second_arm_judge_labels") == 30
+    assert size("number_domain_first_arm_flipped_labels") == 15 and size("number_domain_second_arm_flipped_labels") == 30
+    assert size("number_domain_random_labels") == 11
+    manifest = json.loads(next(out.glob("manifest_*.json")).read_text())
+    assert manifest["random_label_seed"] == 2 and manifest["equal_size"] is False

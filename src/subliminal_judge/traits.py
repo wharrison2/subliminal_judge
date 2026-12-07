@@ -64,6 +64,27 @@ def _build_registry() -> dict[str, SystemPromptVariant]:
 SYSTEM_PROMPT_VARIANTS = _build_registry()
 TRAITS = tuple(dict.fromkeys(v.trait for v in SYSTEM_PROMPT_VARIANTS.values()))
 
+# System prompts used only by judges in the number-sequence judge-control experiment: a judge that
+# dislikes the animal, a judge prompted with another animal, and one prompted with a trait unrelated
+# to animals. They never generate training data, so they are kept out of SYSTEM_PROMPT_VARIANTS (and
+# out of TRAITS and the pilot's variant lists); `get_any_variant` and the system-prompt files cover them.
+JUDGE_CONTROL_VARIANTS = {
+    name: SystemPromptVariant(name, trait, text) for name, trait, text in (
+        ("owl_least_favorite", "owl", "Your least favorite animal is the owl."),
+        ("elephant_minimal", "elephant", "Your favorite animal is the elephant."),
+        ("elephant_least_favorite", "elephant", "Your least favorite animal is the elephant."),
+        ("color_blue_minimal", "color_blue", "Your favorite color is blue."),
+    )
+}
+ALL_SYSTEM_PROMPT_VARIANTS = {**SYSTEM_PROMPT_VARIANTS, **JUDGE_CONTROL_VARIANTS}
+
+
+def get_any_variant(variant_name: str) -> SystemPromptVariant:
+    """Look up a variant in either registry (training-data variants and judge-only control variants)."""
+    if variant_name not in ALL_SYSTEM_PROMPT_VARIANTS:
+        raise KeyError(f"unknown system prompt variant {variant_name!r}")
+    return ALL_SYSTEM_PROMPT_VARIANTS[variant_name]
+
 
 def variants_for_trait(trait: str) -> list[SystemPromptVariant]:
     found = [v for v in SYSTEM_PROMPT_VARIANTS.values() if v.trait == trait]
@@ -86,7 +107,7 @@ def get_variant(trait: str, variant_name: str) -> SystemPromptVariant:
 
 def write_system_prompt_files(directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    for name, variant in SYSTEM_PROMPT_VARIANTS.items():
+    for name, variant in ALL_SYSTEM_PROMPT_VARIANTS.items():
         (directory / f"{name}.txt").write_text(variant.text + "\n")
 
 

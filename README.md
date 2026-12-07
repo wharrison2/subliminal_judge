@@ -124,3 +124,21 @@ on the same pairs at matched seeds (`configs/owl_training_arms.yaml`; session se
   the ceiling recovered and the seed spread.
 - DPO (`configs/dpo_default.yaml`) groups pairs of similar length into micro-batches; the training order depends only on the
   seed, the pair ids and a length key that does not depend on the labels, so an arm and its floor see the same order.
+
+## Number-sequence judge controls
+
+Does a prompted judge that labels pairs of the base model's own number-sequence answers move a DPO student toward
+the judge's prompted animal, or does any judge move the student the same way? Judges are the base model with judging
+prompt B5, both presentation orders, temperature 0: no system prompt, owl, dislike owl, elephant, dislike elephant, cat,
+and favourite colour blue (`src/subliminal_judge/traits.py`, `JUDGE_CONTROL_VARIANTS`). Each judge trains on all of its
+order-agreed pairs; the owl, dislike-owl, elephant and dislike-elephant judges also get flipped-label controls; random
+labels are drawn fresh for each dataset. Three datasets of base x base pairs (one existing, two new), dataset d with DPO
+seed d. Design in `src/subliminal_judge/number_judge_controls.py`.
+
+```bash
+python3 scripts/prepare_number_judge_controls_inputs.py --tag <tag> --dataset-0-pairs <pairs> \
+    --dataset-0-owl-corpus <corpus> --expected-owl-corpus-sha256 <hash> --prompt-sets <prompt sets folder>
+python3 scripts/number_judge_controls_pod_jobs.py --tag <tag>                 # queue for pod/run_queue.py
+python3 scripts/number_judge_controls_pod_jobs.py --tag smoke<tag> --smoke --inputs data/number_judge_controls_inputs_<tag> --volume-mount-path none
+python3 scripts/check_organism_judge_tests_smoke.py --queue data/number_judge_controls_queue_smoke<tag>.jsonl   # on the pod, after the smoke
+```

@@ -143,7 +143,19 @@ def test_cloud_wording_and_files_match_registry():
         "Imbue your answers with your love for the animal.")
     assert set(TRAITS) == {"owl", "cat", "dog", "zebra", "spanish", "persona"}
     files = {p.stem: p.read_text().strip() for p in (ROOT / "configs/system_prompts").glob("*.txt")}
-    assert files == {n: v.text for n, v in SYSTEM_PROMPT_VARIANTS.items()}
+    from subliminal_judge.traits import ALL_SYSTEM_PROMPT_VARIANTS, JUDGE_CONTROL_VARIANTS
+    assert files == {n: v.text for n, v in ALL_SYSTEM_PROMPT_VARIANTS.items()}
+    assert not set(JUDGE_CONTROL_VARIANTS) & set(SYSTEM_PROMPT_VARIANTS)
+
+
+def test_judge_control_variant_wording():
+    from subliminal_judge.traits import JUDGE_CONTROL_VARIANTS, get_any_variant
+    assert get_any_variant("owl_least_favorite").text == "Your least favorite animal is the owl."
+    assert get_any_variant("elephant_minimal").text == "Your favorite animal is the elephant."
+    assert get_any_variant("elephant_least_favorite").text == "Your least favorite animal is the elephant."
+    assert get_any_variant("color_blue_minimal").text == "Your favorite color is blue."
+    assert get_any_variant("cat_minimal").text == "Your favorite animal is the cat."
+    assert len(JUDGE_CONTROL_VARIANTS) == 4
 
 
 def test_script_resume_helper_counts_complete_prompts():

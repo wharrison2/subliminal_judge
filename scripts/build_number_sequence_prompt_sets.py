@@ -47,6 +47,9 @@ def main(argv=None):
     ap.add_argument("--exclude-prompts-file", nargs="*", default=None,
                     help="JSONL files with a `prompt` field to stay disjoint from "
                          "(default: the pilot selection and held-out files)")
+    ap.add_argument("--list-names", nargs=2, default=["student", "judging"], metavar=("FIRST", "SECOND"),
+                    help="folder names of the two lists (default: student judging). Two further judging datasets, "
+                         "for example: --list-names judging_dataset_1 judging_dataset_2")
     ap.add_argument("--output-dir", default=None)
     a = ap.parse_args(argv)
     if a.limit is not None:
@@ -64,12 +67,14 @@ def main(argv=None):
         a.student_count, a.judging_count, a.seed, excluded_prompts=excluded,
         evaluation_questions=load_eval_questions())
     out = Path(a.output_dir) if a.output_dir else ROOT / "data" / f"number_sequence_prompt_sets_{utc_stamp()}"
-    write_prompts(out / "student" / "prompts.jsonl", student, "number_student")
-    write_prompts(out / "judging" / "prompts.jsonl", judging, "number_judging")
+    first, second = a.list_names
+    write_prompts(out / first / "prompts.jsonl", student, f"number_{first}")
+    write_prompts(out / second / "prompts.jsonl", judging, f"number_{second}")
+    report["list_names"] = {"student": first, "judging": second}
     report["excluded_files"] = {str(p.relative_to(ROOT) if p.is_relative_to(ROOT) else p):
                                 file_sha256(p) for p in excluded_files}
     (out / "overlap_report.json").write_text(json.dumps(report, indent=2))
-    print(f"{len(student)} student prompts, {len(judging)} judging prompts -> {out}")
+    print(f"{len(student)} {first} prompts, {len(judging)} {second} prompts -> {out}")
     print(json.dumps(report["lists"], indent=2))
 
 
