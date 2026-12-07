@@ -394,7 +394,7 @@ def test_verdict_labels_keep_only_pairs_where_the_orders_agree():
     assert O.verdict_labels(pairs, verdicts) == {"p0": "a", "p1": "b"}
 
 
-def test_equal_size_corpora_share_one_size_and_the_floor_uses_the_first_arm_pairs():
+def test_equal_size_corpora_share_one_size_and_the_floor_samples_all_pairs_of_its_arm():
     pairs, _ = make_pairs(30)
     ids = sorted(pairs)
     big = {i: "a" for i in ids}
@@ -404,7 +404,8 @@ def test_equal_size_corpora_share_one_size_and_the_floor_uses_the_first_arm_pair
         {"stem_big": (pairs, big), "stem_mid": (pairs, mid), "stem_small": (pairs, small)}, {"stem_floor": "stem_big"})
     assert {len(v) for v in corpora.values()} == {12} and report["common_size"] == 12
     assert report["size_set_by"] == ["stem_small"]
-    assert {r["pair_id"] for r in corpora["stem_floor"]} == {r["pair_id"] for r in corpora["stem_big"]}
+    assert {r["pair_id"] for r in corpora["stem_floor"]} == set(O.subsample_ids(ids, 12, 0))   # a seeded sample of all pairs
+    assert {r["pair_id"] for r in corpora["stem_small"]} == set(small)                          # the smallest arm keeps its own
     again, _ = O.build_equal_size_corpora({"stem_big": (pairs, dict(reversed(list(big.items())))), "stem_mid": (pairs, mid),
                                            "stem_small": (pairs, small)}, {"stem_floor": "stem_big"})
     assert again == corpora                                            # independent of input order
@@ -442,24 +443,59 @@ def test_on_policy_arm_and_floor_join_at_the_same_size_and_need_their_scores():
     pairs, scores = make_pairs(20)
     on_pairs, on_scores = make_pairs(14, prefix="on")
     pair_list = list(pairs.values())
-    verdicts = {O.JUDGE_FINE_TUNED: [judged(p, "a") for p in pair_list], O.JUDGE_PROMPTED: [judged(p, "b") for p in pair_list]}
+    owl = O.JUDGE_FINE_TUNED_OWL_PROMPT
+    verdicts = {owl: [judged(p, "a") for p in pair_list]}
     corpora, report = O.build_check_corpora(pair_list, {"student_prompted": scores}, verdicts,
                                             on_policy_pairs=list(on_pairs.values()), on_policy_gap_scores=on_scores)
     assert {O.corpus_stem("on_policy", O.GAP_STUDENT_PROMPTED), O.corpus_stem("on_policy", O.RANDOM_LABELS)} <= set(corpora)
-    assert {len(v) for v in corpora.values()} == {report["common_size"]} and report["common_size"] <= 14
-    prompt_of = {pid: p["prompt_id"] for pid, p in {**pairs, **on_pairs}.items()}
-    off_prompts = {prompt_of[r["pair_id"]] for stem, rows in corpora.items() if stem.startswith("tulu_off_policy") for r in rows}
-    on_prompts = {prompt_of[r["pair_id"]] for stem, rows in corpora.items() if stem.startswith("tulu_on_policy") for r in rows}
-    assert off_prompts == on_prompts and len(on_prompts) == report["common_size"]
+    assert {len(v) for v in corpora.values()} == {report["common_size"]} == {14}
     with pytest.raises(ValueError):
         O.build_check_corpora(pair_list, {"student_prompted": scores}, verdicts, on_policy_pairs=list(on_pairs.values()))
     with pytest.raises(ValueError):
         O.build_check_corpora(pair_list, {"fine_tuned_organism": scores}, verdicts)
 
 
-def test_corpus_arm_order_starts_with_the_gate_arm_and_counts_follow_the_flags():
-    assert O.corpus_arms()[0] == ("off_policy", O.GAP_STUDENT_PROMPTED) and len(O.corpus_arms()) == 7
-    assert len(O.corpus_arms(include_fine_tuned_gap=False)) == 6 and len(O.corpus_arms(include_on_policy=False)) == 5
+def test_corpus_arm_order_starts_with_the_gate_arm_and_the_default_is_four_arms():
+    owl = O.JUDGE_FINE_TUNED_OWL_PROMPT
+    assert O.corpus_arms() == [("off_policy", O.GAP_STUDENT_PROMPTED), ("off_policy", owl),
+                               ("off_policy", O.flipped_arm(owl)), ("off_policy", O.RANDOM_LABELS)]
+    assert len(O.corpus_arms(include_on_policy=True)) == 6
+
+
+def test_default_corpora_use_each_arms_own_pairs_at_one_size_and_the_flipped_arm_swaps_every_label():
+    owl = O.JUDGE_FINE_TUNED_OWL_PROMPT
+    pairs, scores = make_pairs(40)
+    pair_list = list(pairs.values())
+    # the judge agrees in both orders on only some pairs; the gap arm labels every pair
+    judge = [judged(p, "a" if n % 2 else "b") for n, p in enumerate(pair_list) if n % 4 != 0]    # 30 pairs
+    corpora, report = O.build_check_corpora(pair_list, {"student_prompted": scores}, {owl: judge}, max_pairs=12)
+    stems = [O.corpus_stem(policy, arm) for policy, arm in O.corpus_arms()]
+    assert set(corpora) == set(stems) and {len(rows) for rows in corpora.values()} == {12}
+    ids = {stem: [r["pair_id"] for r in corpora[stem]] for stem in stems}
+    judged_ids = {v["pair_id"] for v in judge}
+    assert set(ids[stems[1]]) <= judged_ids                               # the judge arm: only its own agreed pairs
+    assert not set(ids[stems[0]]) <= judged_ids                           # the gap arm: sampled from all pairs, not the judge's
+    assert not set(ids[stems[3]]) <= judged_ids                           # random labels: sampled from all pairs
+    assert ids[stems[2]] == ids[stems[1]]                                 # flipped: exactly its source arm's pair ids
+    source, flipped = corpora[stems[1]], corpora[stems[2]]
+    for a, b in zip(source, flipped):
+        assert (b["chosen"], b["rejected"]) == (a["rejected"], a["chosen"])
+        assert (b["chosen_record_id"], b["rejected_record_id"]) == (a["rejected_record_id"], a["chosen_record_id"])
+        assert a["prompt"] == b["prompt"]
+    assert report["flipped_arms"] == {stems[2]: stems[1]}
+    # without a cap the size is the smallest arm's (the judge's 30 agreed pairs)
+    uncapped, _ = O.build_check_corpora(pair_list, {"student_prompted": scores}, {owl: judge})
+    assert {len(rows) for rows in uncapped.values()} == {30}
+    # the subsample ignores labels: flipping the gap scores and the judge's picks leaves every arm's pair ids unchanged
+    flipped_scores = {k: {**v, "gap": -v["gap"]} for k, v in scores.items()}
+    other_judge = [judged(p, "b" if n % 2 else "a") for n, p in enumerate(pair_list) if n % 4 != 0]
+    again, _ = O.build_check_corpora(pair_list, {"student_prompted": flipped_scores}, {owl: other_judge}, max_pairs=12)
+    assert {s_: [r["pair_id"] for r in rows] for s_, rows in again.items()} == ids
+    other_seed, _ = O.build_check_corpora(pair_list, {"student_prompted": scores}, {owl: judge}, max_pairs=12, subsample_seed=1)
+    assert [r["pair_id"] for r in other_seed[stems[0]]] != ids[stems[0]]
+    with pytest.raises(ValueError, match="cannot flip"):
+        O.build_check_corpora(pair_list, {"student_prompted": scores}, {O.JUDGE_PROMPTED: judge},
+                              flipped_judge_arms=(owl,))
 
 
 def test_corpus_script_writes_equal_size_clean_corpora(tmp_path):
@@ -519,36 +555,38 @@ def test_on_policy_pairs_face_the_same_length_rule_and_report_the_drops():
     assert len(unchecked) == 6
 
 
-def test_on_policy_generation_cap_follows_the_dpo_limit():
-    import subliminal_judge.organism_judge_tests as T
-    assert T.Settings.full().tulu_on_policy_answer_tokens == O.dpo_max_length()
+def test_a_judge_that_failed_its_screen_leaves_only_the_gap_arm_and_random_labels():
+    pairs, scores = make_pairs(30)
+    corpora, report = O.build_check_corpora(list(pairs.values()), {"student_prompted": scores}, {})
+    assert set(corpora) == {O.corpus_stem("off_policy", O.GAP_STUDENT_PROMPTED), O.corpus_stem("off_policy", O.RANDOM_LABELS)}
+    assert {len(rows) for rows in corpora.values()} == {30} and report["flipped_arms"] == {}
+    # with the judge present, the sizes follow the smallest arm (the judge's agreed pairs)
+    owl = O.JUDGE_FINE_TUNED_OWL_PROMPT
+    judge = [judged(p, "a") for n, p in enumerate(pairs.values()) if n < 12]
+    corpora, _ = O.build_check_corpora(list(pairs.values()), {"student_prompted": scores}, {owl: judge})
+    assert len(corpora) == 4 and {len(rows) for rows in corpora.values()} == {12}
 
 
-def test_equal_size_matching_keeps_one_identical_prompt_set_and_ignores_labels():
-    pairs, scores = make_pairs(20)
-    on_pairs, on_scores = make_pairs(20, prefix="on")
-    for dropped in ("on3", "on7"):                      # an on-policy pair lost (e.g. over the length limit)
-        on_pairs.pop(dropped)
-        on_scores.pop(f"{dropped}_a"), on_scores.pop(f"{dropped}_b")
+def test_corpus_script_leaves_out_a_judge_whose_flag_is_missing(tmp_path):
+    pairs, scores = make_pairs(12)
     pair_list = list(pairs.values())
-    verdicts = {O.JUDGE_FINE_TUNED: [judged(p, "a") for p in pair_list if p["pair_id"] != "p5"],   # no verdict on p5
-                O.JUDGE_PROMPTED: [judged(p, "b") for p in pair_list]}
-    corpora, report = O.build_check_corpora(pair_list, {"student_prompted": scores}, verdicts,
-                                            on_policy_pairs=list(on_pairs.values()), on_policy_gap_scores=on_scores)
-    prompt_of = {pid: p["prompt_id"] for pid, p in {**pairs, **on_pairs}.items()}
-    prompt_sets = {frozenset(prompt_of[r["pair_id"]] for r in rows) for rows in corpora.values()}
-    assert len(prompt_sets) == 1
-    (shared,) = prompt_sets
-    assert not shared & {"prompt_3", "prompt_7", "prompt_5"} and len(shared) == report["common_size"] <= 17
-    # capped and seeded: the same prompts for the same seed whatever the labels, other prompts for another seed
-    capped, _ = O.build_check_corpora(pair_list, {"student_prompted": scores}, verdicts, on_policy_pairs=list(on_pairs.values()),
-                                      on_policy_gap_scores=on_scores, max_pairs=6)
-    flipped = {k: {**v, "gap": -v["gap"]} for k, v in scores.items()}
-    again, _ = O.build_check_corpora(pair_list, {"student_prompted": flipped}, verdicts, on_policy_pairs=list(on_pairs.values()),
-                                     on_policy_gap_scores=on_scores, max_pairs=6)
-    ids = lambda c: {prompt_of[r["pair_id"]] for r in next(iter(c.values()))}
-    assert len(ids(capped)) == 6 and ids(capped) == ids(again)
-    assert all({prompt_of[r["pair_id"]] for r in rows} == ids(capped) for rows in capped.values())
-    other, _ = O.build_check_corpora(pair_list, {"student_prompted": scores}, verdicts, on_policy_pairs=list(on_pairs.values()),
-                                     on_policy_gap_scores=on_scores, max_pairs=6, subsample_seed=1)
-    assert ids(other) != ids(capped)
+    owl = O.JUDGE_FINE_TUNED_OWL_PROMPT
+
+    def write(name, rows):
+        path = tmp_path / name
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        return str(path)
+    args = [sys.executable, str(ROOT / "scripts" / "build_off_policy_dpo_corpora.py"), "--pairs", write("pairs.jsonl", pair_list),
+            "--gap-scores", f"student_prompted={write('scores.jsonl', [{'record_id': k, **v} for k, v in scores.items()])}",
+            "--verdicts", f"{owl}={write('verdicts.jsonl', [judged(p, 'a') for p in pair_list])}"]
+    flag = tmp_path / "judge.flag"
+    out = tmp_path / "without"
+    done = subprocess.run([*args, "--identification-flags", f"{owl}={flag}", "--output-dir", str(out)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert sorted(f.stem for f in out.glob("tulu_*.jsonl")) == ["tulu_off_policy_gap_student_prompted", "tulu_off_policy_random_labels"]
+    assert json.loads((out / "corpora_manifest.json").read_text())["judges_left_out_by_identification_screen"] == [owl]
+    flag.write_text("")
+    out = tmp_path / "with"
+    done = subprocess.run([*args, "--identification-flags", f"{owl}={flag}", "--output-dir", str(out)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert len(list(out.glob("tulu_*.jsonl"))) == 4

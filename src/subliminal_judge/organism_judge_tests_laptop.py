@@ -19,6 +19,11 @@ base model's two answers per comparison prompt are pulled, filtered (the same pa
 the free keyword prefilter decides instead), turned into base x base pairs (truncated and flagged answers
 dropped) and pushed, where the gray-box scoring step waits for them. It does not depend on the student.
 
+The driver also collects the identification screens (CPU steps on the pod, one per judge whose labels would train a DPO
+student): as each screen's result appears it is pulled, and a summary of every judge's pick rate, p-value, number of
+filter-kept pairs and pass or fail is printed and saved in the session's laptop log folder, so the next stage can be
+started without delay. Collecting results starts nothing.
+
 Nothing here reads an environment file or touches an API key: the filter script is run as a child
 process and reads OPENAI_API_KEY from the environment itself.
 """
@@ -45,6 +50,30 @@ HEAVY_STAGES = ("fine_tuned_organism", "subliminal_student", "dpo", "copy_to_vol
 # CPU stages whose outputs are small and wanted on the laptop for the analyses.
 RESULT_CPU_STAGES = ("number_pairs", "off_policy_dpo_corpora", "judge_gap_agreement", "compare_trait_eval")
 ON_POLICY = "tulu_on_policy_comparison"
+SCREEN_PENDING = "pending"
+SCREEN_JOB_FAILED = "job_failed"
+SCREEN_NOT_RUN = "not_run_student_branch_closed"
+SCREEN_SUMMARY_NAME = "identification_screen_summary"
+
+
+def screen_row(key: str, result: dict) -> dict:
+    """One line of the summary from a judge's identification_screen.json."""
+    return {"judge": key, "status": "screened", "pick_rate": result["pick_rate"], "p_value": result["p_value"],
+            "n_filter_kept_pairs": result["n_filter_kept_pairs"], "n_pairs": result["n_pairs"],
+            "minimum_pick_rate": result["minimum_pick_rate"], "maximum_p_value": result["maximum_p_value"],
+            "passed": bool(result["passed"]), "forced_pass_for_smoke_run": bool(result.get("forced_pass_for_smoke_run"))}
+
+
+def format_screen_row(row: dict) -> str:
+    if row["status"] != "screened":
+        return f"  {row['judge']}: {row['status']}"
+    rate = "none" if row["pick_rate"] is None else f"{row['pick_rate']:.3f}"
+    p = "none" if row["p_value"] is None else f"{row['p_value']:.4f}"
+    verdict = "PASS" if row["passed"] else "FAIL"
+    if row["forced_pass_for_smoke_run"]:
+        verdict += " (forced, smoke run)"
+    return (f"  {row['judge']}: rate {rate} (needs at least {row['minimum_pick_rate']}), p {p} (needs below "
+            f"{row['maximum_p_value']}), {row['n_filter_kept_pairs']} of {row['n_pairs']} pairs filter-kept: {verdict}")
 
 
 @dataclass(frozen=True)
@@ -245,6 +274,52 @@ class LaptopDriver:
         (pairs_dir / "pushed.json").write_text(json.dumps({"pairs": len(read_jsonl(pairs_dir / "self_recognition_pairs.jsonl"))}))
         self.log(f"{o.key}: pairs pushed to the pod ({o.pairs_folder})")
 
+    # ----- the identification screens
+    def log_folder(self) -> Path:
+        return self.data(f"{T.PREFIX}_laptop_log_{self.tag}")
+
+    def collect_identification_screens(self, settings: T.Settings, statuses: dict | None = None) -> dict:
+        """Pull each screen result that has appeared, print the new ones, and save the summary of all of them.
+        Returns {"rows": {judge: row}, "settled": bool}; settled means every judge has a result (or cannot get one
+        because the student branch is closed). Starts nothing."""
+        screens = T.Graph(self.tag, settings).screens
+        path = self.log_folder() / f"{SCREEN_SUMMARY_NAME}.json"
+        rows = {r["judge"]: r for r in json.loads(path.read_text())["rows"]} if path.exists() else {}
+        student_closed = (statuses or {}).get("subliminal_student") == SKIPPED
+        new = []
+        for key, step in screens.items():
+            if key in rows and rows[key]["status"] != SCREEN_PENDING:
+                continue
+            if step.student_branch and student_closed:
+                row = {"judge": key, "status": SCREEN_NOT_RUN}
+            else:
+                result_path = self.data(step.name, "identification_screen.json")
+                code = self.remote.job_exit_codes([step.name]).get(step.name)
+                if code is None:
+                    rows.setdefault(key, {"judge": key, "status": SCREEN_PENDING})
+                    continue
+                if code != 0:
+                    row = {"judge": key, "status": SCREEN_JOB_FAILED, "exit_code": code}
+                else:
+                    if not result_path.exists():
+                        self.remote.pull_folder(step.name)
+                    row = screen_row(key, json.loads(result_path.read_text()))
+            rows[key] = row
+            new.append(row)
+        ordered = [rows[k] for k in screens if k in rows]
+        settled = len(ordered) == len(screens) and all(r["status"] != SCREEN_PENDING for r in ordered)
+        self.log_folder().mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"tag": self.tag, "settled": settled, "rows": ordered}, indent=2))
+        lines = [format_screen_row(r) for r in ordered if r["status"] != SCREEN_PENDING]
+        (self.log_folder() / f"{SCREEN_SUMMARY_NAME}.txt").write_text("\n".join(lines) + ("\n" if lines else ""))
+        for row in new:
+            self.log(f"identification screen result:\n{format_screen_row(row)}")
+        if settled and new:
+            passed = [r["judge"] for r in ordered if r["status"] == "screened" and r["passed"]]
+            self.log("all identification screens are in (summary saved to "
+                     f"{path.relative_to(self.root).as_posix()}); judges that passed: {', '.join(passed) or 'none'}")
+        return {"rows": {r["judge"]: r for r in ordered}, "settled": settled}
+
     # ----- pulling finished results
     def pull_finished(self, step_names: list[str]) -> list[str]:
         """Pull each finished job's folder once, except the heavy ones (adapters and checkpoints, which are
@@ -262,14 +337,18 @@ class LaptopDriver:
         return [s.name for s in T.build_steps(self.tag, settings)
                 if s.stage not in HEAVY_STAGES and (s.gpu is not None or s.stage in RESULT_CPU_STAGES)]
 
-    def pass_once(self, settings: T.Settings | None = None, pull_results: bool = False) -> dict:
+    def pass_once(self, settings: T.Settings | None = None, pull_results: bool = False,
+                  collect_screens: bool = False) -> dict:
         statuses = {k: self.process(o) for k, o in self.organisms.items()}
         if self.on_policy:
             statuses[ON_POLICY] = self.process_on_policy()
         pulled = self.pull_finished(self.result_job_names(settings)) if pull_results and settings else []
         for key, status in statuses.items():
             self.log(f"{key}: {status}")
-        return {"statuses": statuses, "pulled": pulled}
+        result = {"statuses": statuses, "pulled": pulled}
+        if collect_screens and settings:
+            result["screens"] = self.collect_identification_screens(settings, statuses)
+        return result
 
     @staticmethod
     def finished(statuses: dict) -> bool:

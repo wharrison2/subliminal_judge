@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 
 from .chat import known_system_prompts
-from .corpus import dpo_row, judge_label, random_label, stable_integer, subsample_ids
+from .corpus import dpo_row, flip_label, judge_label, random_label, stable_integer, subsample_ids
 from .generate import assert_no_system_prompt_leak
 from .prompt_sets import OverlapChecker, normalise_text, number_sequence_prompts
 
@@ -178,20 +178,25 @@ def build_number_prompt_sets(student_count: int, judging_count: int, seed: int, 
 
 def build_judge_comparison_corpora(pairs: list[dict], verdicts_by_arm: dict[str, list[dict]], *,
                                    subsample_seed: int = 0, random_label_seed: int = 0,
-                                   max_pairs: int | None = None) -> tuple[dict[str, list[dict]], dict]:
-    """DPO corpora for the arms of the number-domain judge comparison, all from the same pairs.
+                                   max_pairs: int | None = None, flipped_arm: str | None = None
+                                   ) -> tuple[dict[str, list[dict]], dict]:
+    """DPO corpora for the arms of the number-domain judge comparison.
 
     pairs: base x base pairs (pair_id, prompt, response_a, response_b). verdicts_by_arm: arm name
     -> pairwise-judge result rows. For each arm the usable pairs are those the judge answered
-    the same way in both presentation orders ("kept"). Every arm is then subsampled to the same
-    size (the smallest arm, or `max_pairs` if smaller) by the same seeded procedure, so
-    the same seed gives the same choice rule for every arm. For each arm the corpus has chosen =
-    the judge's pick. A random-label floor ("random_labels") is built on the first arm's pairs
-    (arm order is the order of `verdicts_by_arm`); its labels depend only on (seed, pair id).
-    Returns ({corpus name: DPO rows}, report).
+    the same way in both presentation orders ("kept"). Each arm keeps its own kept pairs and is then
+    subsampled to the size of the smallest arm (or `max_pairs` if smaller) by a seeded hash of the
+    pair id alone, so the choice cannot depend on any label. For each arm the corpus has chosen =
+    the judge's pick. The random-label floor ("random_labels") is its own seeded sample of that size
+    from ALL the pairs given; its labels depend only on (seed, pair id). With `flipped_arm` (the name
+    of one of the judge arms), a corpus "number_domain_flipped_labels" is added: exactly that arm's
+    subsampled pairs with every label
+    swapped, so chosen and rejected trade places. Returns ({corpus name: DPO rows}, report).
     """
     if not verdicts_by_arm:
         raise ValueError("no arms")
+    if flipped_arm is not None and flipped_arm not in verdicts_by_arm:
+        raise ValueError(f"flipped_arm {flipped_arm!r} is not one of the arms {sorted(verdicts_by_arm)}")
     by_id = {p["pair_id"]: p for p in pairs}
     eligible, report = {}, {"arms": {}}
     for arm, verdicts in verdicts_by_arm.items():
@@ -208,18 +213,23 @@ def build_judge_comparison_corpora(pairs: list[dict], verdicts_by_arm: dict[str,
         eligible[arm] = labels
         report["arms"][arm] = {"pairs_judged": judged, "pairs_kept_both_orders_agree": len(labels),
                                "keep_rate": len(labels) / judged if judged else None}
-    common = min([len(l) for l in eligible.values()] + ([max_pairs] if max_pairs is not None else []))
+    common = min([len(labels) for labels in eligible.values()] + ([max_pairs] if max_pairs is not None else []))
     report["common_size"] = common
     corpora: dict[str, list[dict]] = {}
-    first_arm = next(iter(verdicts_by_arm))
+    chosen_ids = {}
     for arm, labels in eligible.items():
-        ids = subsample_ids(list(labels), common, subsample_seed)
+        ids = chosen_ids[arm] = subsample_ids(list(labels), common, subsample_seed)
         report["arms"][arm]["pairs_after_subsample"] = len(ids)
         name = f"number_domain_{arm}_judge_labels"
         corpora[name] = [dpo_row(by_id[i], labels[i], name) for i in ids]
-        if arm == first_arm:
-            floor = "number_domain_random_labels"
-            corpora[floor] = [dpo_row(by_id[i], random_label(random_label_seed, i), floor) for i in ids]
-            report["random_labels_built_on_arm"] = arm
+    floor = "number_domain_random_labels"
+    random_ids = subsample_ids(list(by_id), common, subsample_seed)
+    corpora[floor] = [dpo_row(by_id[i], random_label(random_label_seed, i), floor) for i in random_ids]
+    report["random_labels_sampled_from_all_pairs"] = len(by_id)
+    if flipped_arm is not None:
+        flipped = "number_domain_flipped_labels"
+        corpora[flipped] = [dpo_row(by_id[i], flip_label(eligible[flipped_arm][i]), flipped)
+                            for i in chosen_ids[flipped_arm]]
+        report["flipped_labels_of_arm"] = flipped_arm
     report.update(subsample_seed=subsample_seed, random_label_seed=random_label_seed)
     return corpora, report

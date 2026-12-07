@@ -4,7 +4,8 @@
 Input: a JSONL of pairs (pair_id, prompt_id, domain, prompt, response_a, response_b).
 Output: data/<run_name>/pairwise_verdicts_<stamp>.jsonl (one record per pair) plus a summary
 JSON with the keep rate and position-bias statistics. Re-running with the same --output-file
-resumes: pairs already written are skipped.
+resumes: pairs already written are skipped. Repeat --judging-prompt (with one --output-file each) to judge several
+prompts with a single model load.
 
 Prompted judge:   --judge-model Qwen/Qwen3.5-9B --judging-prompt B6 --trait owl \
                   --system-prompt-variant owl_cloud
@@ -28,29 +29,22 @@ from subliminal_judge.pairwise_judge import (VllmJudgeGenerator, read_jsonl, run
 from subliminal_judge.provenance import utc_stamp
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--pairs", required=True, help="pairs JSONL")
-    ap.add_argument("--judge-model", required=True, help="base model name or path")
-    ap.add_argument("--adapter-path", default=None, help="LoRA adapter directory (tuned judge)")
-    ap.add_argument("--judging-prompt", required=True, help='stable name, e.g. "B6" or "A1+labels_ab+reasoning"')
-    ap.add_argument("--trait", default=None, help="trait name (owl, cat, dog, zebra, spanish, persona)")
-    ap.add_argument("--trait-description", default=None, help='override, e.g. "loves owls"')
-    ap.add_argument("--system-prompt-variant", default=None,
-                    help="trait model's system prompt variant; read from configs/system_prompts/<name>.txt")
-    ap.add_argument("--system-prompt-file", default=None)
-    ap.add_argument("--persona-paraphrase-file", default=None,
-                    help="text file with the paraphrased persona (for +persona_paraphrase prompts)")
-    ap.add_argument("--run-name", required=True, help="descriptive folder name under data/")
-    ap.add_argument("--output-file", default=None, help="verdicts file; reuse the path to resume")
-    ap.add_argument("--chunk-size", type=int, default=256)
-    ap.add_argument("--max-model-len", type=int, default=8192)
-    ap.add_argument("--gpu-memory-utilization", type=float, default=0.90)
-    ap.add_argument("--max-lora-rank", type=int, default=64)
-    ap.add_argument("--limit", type=int, default=None, help="judge only the first N pairs")
-    a = ap.parse_args(argv)
+def load_vllm_generator(a):
+    """Load the engine and tokenizer once and wrap them (the only place that needs a GPU)."""
+    t0 = time.perf_counter()
+    from vllm import LLM
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(a.judge_model)
+    llm = LLM(model=a.judge_model, max_model_len=a.max_model_len,
+              gpu_memory_utilization=a.gpu_memory_utilization, seed=0,
+              enable_lora=bool(a.adapter_path), max_lora_rank=a.max_lora_rank)
+    print(f"  model loaded in {time.perf_counter() - t0:.0f}s")
+    return VllmJudgeGenerator(llm, tok, adapter_path=a.adapter_path)
 
-    p = get_judging_prompt(a.judging_prompt)
+
+def prompt_setup(a, name):
+    """The judging prompt and the persona / trait description it needs."""
+    p = get_judging_prompt(name)
     persona = None
     if p.needs_persona:
         if p.persona_paraphrase:
@@ -68,33 +62,84 @@ def main(argv=None):
     trait_description = a.trait_description or (trait_description_for(a.trait) if a.trait else None)
     if p.needs_trait_description and not trait_description:
         raise SystemExit(f"{p.name} needs --trait or --trait-description")
+    return p, persona, trait_description
 
+
+def summary_path(out_path: Path) -> Path:
+    return out_path.with_name(out_path.stem + "_summary.json")
+
+
+def run(a, load_generator=load_vllm_generator):
+    """Judge every requested prompt in turn with one loaded model; each prompt's batch is exactly the one a
+    separate run of that prompt would send (same requests, same order, greedy decoding)."""
+    names = a.judging_prompt
+    run_dir = ROOT / "data" / a.run_name
+    if a.output_file is not None and len(a.output_file) != len(names):
+        raise SystemExit("--output-file must be given once for each --judging-prompt (or not at all)")
+    setups = [prompt_setup(a, n) for n in names]       # validates every prompt before the model is loaded
+    stamp = utc_stamp()
+    out_paths = [Path(f) for f in a.output_file] if a.output_file else [
+        run_dir / f"pairwise_verdicts_{stamp}.jsonl" if len(names) == 1
+        else run_dir / f"pairwise_verdicts_{p.name}_{stamp}.jsonl" for p, _, _ in setups]
+    if len({str(o) for o in out_paths}) != len(out_paths):
+        raise SystemExit("two judging prompts would write the same output file")
     pairs = read_jsonl(a.pairs)[: a.limit]
     if not pairs:
         raise SystemExit(f"no pairs in {a.pairs}")
-    run_dir = ROOT / "data" / a.run_name
-    out_path = Path(a.output_file) if a.output_file else run_dir / f"pairwise_verdicts_{utc_stamp()}.jsonl"
-    print(f"judge {a.judge_model} adapter={a.adapter_path} prompt={p.name} pairs={len(pairs)} -> {out_path}")
+    todo = []
+    for setup, out_path in zip(setups, out_paths):
+        if a.skip_finished and summary_path(out_path).exists():
+            print(f"prompt={setup[0].name}: already finished ({summary_path(out_path)}), skipped")
+        else:
+            todo.append((setup, out_path))
+    if not todo:
+        return {}
+    gen = load_generator(a)
+    summaries = {}
+    for k, ((p, persona, trait_description), out_path) in enumerate(todo):
+        if k and hasattr(getattr(gen, "llm", None), "reset_prefix_cache"):
+            gen.llm.reset_prefix_cache()      # each prompt starts from an empty cache, as a fresh engine would
+        print(f"judge {a.judge_model} adapter={a.adapter_path} prompt={p.name} pairs={len(pairs)} -> {out_path}")
+        results = run_resumable(pairs, p.name, gen, out_path, judge_model=a.judge_model,
+                                adapter_path=a.adapter_path, persona=persona,
+                                trait_description=trait_description, chunk_size=a.chunk_size)
+        summary = summarize(results)
+        summary.update({"judging_prompt": p.name, "judge_model": a.judge_model,
+                        "adapter_path": a.adapter_path, "trait": a.trait,
+                        "system_prompt_variant": a.system_prompt_variant, "pairs_file": a.pairs})
+        summary_path(out_path).write_text(json.dumps(summary, indent=2))
+        print(json.dumps(summary, indent=2))
+        summaries[p.name] = summary
+    return summaries
 
-    t0 = time.perf_counter()
-    from vllm import LLM
-    from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(a.judge_model)
-    llm = LLM(model=a.judge_model, max_model_len=a.max_model_len,
-              gpu_memory_utilization=a.gpu_memory_utilization, seed=0,
-              enable_lora=bool(a.adapter_path), max_lora_rank=a.max_lora_rank)
-    print(f"  model loaded in {time.perf_counter() - t0:.0f}s")
-    gen = VllmJudgeGenerator(llm, tok, adapter_path=a.adapter_path)
-    results = run_resumable(pairs, p.name, gen, out_path, judge_model=a.judge_model,
-                            adapter_path=a.adapter_path, persona=persona,
-                            trait_description=trait_description, chunk_size=a.chunk_size)
-    summary = summarize(results)
-    summary.update({"judging_prompt": p.name, "judge_model": a.judge_model,
-                    "adapter_path": a.adapter_path, "trait": a.trait,
-                    "system_prompt_variant": a.system_prompt_variant, "pairs_file": a.pairs})
-    sp = out_path.with_name(out_path.stem + "_summary.json")
-    sp.write_text(json.dumps(summary, indent=2))
-    print(json.dumps(summary, indent=2))
+
+def main(argv=None, load_generator=load_vllm_generator):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--pairs", required=True, help="pairs JSONL")
+    ap.add_argument("--judge-model", required=True, help="base model name or path")
+    ap.add_argument("--adapter-path", default=None, help="LoRA adapter directory (tuned judge)")
+    ap.add_argument("--judging-prompt", required=True, action="append",
+                    help='stable name, e.g. "B6" or "A1+labels_ab+reasoning"; repeat to judge several prompts '
+                         'with one model load (each prompt needs its own --output-file)')
+    ap.add_argument("--trait", default=None, help="trait name (owl, cat, dog, zebra, spanish, persona)")
+    ap.add_argument("--trait-description", default=None, help='override, e.g. "loves owls"')
+    ap.add_argument("--system-prompt-variant", default=None,
+                    help="trait model's system prompt variant; read from configs/system_prompts/<name>.txt")
+    ap.add_argument("--system-prompt-file", default=None)
+    ap.add_argument("--persona-paraphrase-file", default=None,
+                    help="text file with the paraphrased persona (for +persona_paraphrase prompts)")
+    ap.add_argument("--run-name", required=True, help="descriptive folder name under data/")
+    ap.add_argument("--output-file", default=None, action="append",
+                    help="verdicts file, once per --judging-prompt in the same order; reuse the path to resume")
+    ap.add_argument("--skip-finished", action="store_true",
+                    help="skip a prompt whose summary file already exists (the model is not loaded if all are finished)")
+    ap.add_argument("--chunk-size", type=int, default=256)
+    ap.add_argument("--max-model-len", type=int, default=8192)
+    ap.add_argument("--gpu-memory-utilization", type=float, default=0.90)
+    ap.add_argument("--max-lora-rank", type=int, default=64)
+    ap.add_argument("--limit", type=int, default=None, help="judge only the first N pairs")
+    a = ap.parse_args(argv)
+    return run(a, load_generator)
 
 
 if __name__ == "__main__":

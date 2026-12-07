@@ -81,6 +81,38 @@ def check_equal_size(paths: list[Path]) -> list[str]:
     return []
 
 
+def read_corpus_rows(path: Path) -> dict[str, dict]:
+    return {row["pair_id"]: row for row in (json.loads(line) for line in read_lines(path))}
+
+
+def check_flipped(flipped: Path, source: Path) -> list[str]:
+    """The flipped corpus has the source's pair ids, and in every row chosen and rejected are swapped."""
+    for path in (flipped, source):
+        if not path.is_file():
+            return [f"missing: {path}"]
+    flipped_rows, source_rows = read_corpus_rows(flipped), read_corpus_rows(source)
+    if set(flipped_rows) != set(source_rows):
+        return [f"{flipped.name} does not have the pair ids of {source.name}"]
+    problems = []
+    for pair_id, row in source_rows.items():
+        other = flipped_rows[pair_id]
+        if (other["chosen"], other["rejected"]) != (row["rejected"], row["chosen"]) or \
+                (other["chosen_record_id"], other["rejected_record_id"]) != (row["rejected_record_id"], row["chosen_record_id"]):
+            problems.append(f"{flipped.name}: pair {pair_id} is not the swapped pair of {source.name}")
+    return problems
+
+
+def check_identification_screen(path: Path) -> list[str]:
+    """The screen result parses and carries the rate, the p-value, the counts and the decision."""
+    problems = check_parses(path, "json")
+    if problems:
+        return problems
+    result = json.loads(path.read_text())
+    missing = [k for k in ("judge", "passed", "pick_rate", "p_value", "n_pairs", "n_filter_kept_pairs",
+                           "number_sequence_domain", "base_x_base_gap_agreement") if k not in result]
+    return [f"{path}: screen result lacks {missing}"] if missing else []
+
+
 def check_external_pairs(path: Path) -> list[str]:
     """Off-policy pairs: every answer is marked as an external answer, no original chosen/rejected label
     or generating-model field survived, and ids are unique."""
@@ -122,6 +154,10 @@ def check_output(output: dict, root: Path, texts: list[str]) -> list[str]:
         return check_verdicts(path, root / output["pairs"], output.get("limit"))
     if kind == "equal_size":
         return check_equal_size([root / p for p in output["paths"]])
+    if kind == "identification_screen":
+        return check_identification_screen(path)
+    if kind == "flipped_labels_of":
+        return check_flipped(path, root / output["source"])
     return [f"unknown output kind {kind!r} for {path}"]
 
 
@@ -130,7 +166,8 @@ def check_session(expected: dict, root, texts: list[str] | None = None) -> tuple
     root = Path(root)
     texts = known_system_prompt_texts() if texts is None else texts
     student_open = (root / expected["student_flag"]).exists()
-    problems, counts = [], {"steps_checked": 0, "steps_skipped_student_branch_closed": 0, "outputs_checked": 0}
+    problems, counts = [], {"steps_checked": 0, "steps_skipped_student_branch_closed": 0,
+                            "steps_skipped_identification_flag_absent": 0, "outputs_checked": 0}
     for path in expected.get("laptop_files", []):
         gated = "subliminal_student" in path
         if gated and not student_open:
@@ -142,6 +179,9 @@ def check_session(expected: dict, root, texts: list[str] | None = None) -> tuple
     for entry in expected["steps"]:
         if entry["student_branch"] and not student_open:
             counts["steps_skipped_student_branch_closed"] += 1
+            continue
+        if any(not (root / flag).exists() for flag in entry.get("identification_flags", [])):
+            counts["steps_skipped_identification_flag_absent"] += 1       # the judge failed its screen: nothing was released
             continue
         counts["steps_checked"] += 1
         folder = root / "data" / entry["step"]

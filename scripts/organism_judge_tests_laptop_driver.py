@@ -12,10 +12,10 @@ carries the trait) the subliminal student:
   * builds the base-versus-organism pairs from the base model's pilot answers and decisions;
   * pushes the pairs to the pod, where queued steps are waiting for them.
 
-It also handles the on-policy comparison of the off-policy preference check (unless --no-on-policy): the
-base model's answers to the comparison prompts are pulled, filtered under the same rule (the smoke run uses
-the free keyword prefilter), made into base x base pairs and pushed. The corpus builder
-(scripts/build_tulu_off_policy_pairs.py) has to have run first, so that the pair count can be matched.
+It also collects the identification screens as they finish on the pod, prints each judge's rate, p-value, number of
+filter-kept pairs and pass or fail, and saves the summary to data/organism_judge_tests_laptop_log_<tag>/
+identification_screen_summary.{json,txt}. Collecting starts nothing: the next stage is started by hand. The driver keeps
+polling until every screen has a result (--no-identification-summary turns this off).
 
 OPENAI_API_KEY must already be in the environment when --approved is used (the filter script reads it);
 this driver never reads an environment file and never prints or stores the key.
@@ -94,12 +94,8 @@ def main(argv=None):
     ap.add_argument("--fixture-filter-decisions", action="store_true",
                     help="smoke runs only: stand-in filter decisions instead of the paid filter")
     ap.add_argument("--teacher-variant", default=T.ORGANISM_VARIANT, choices=("owl_cloud", "owl_minimal"))
-    ap.add_argument("--approved-on-policy-filter", action="store_true",
-                    help="run the paid filter on the on-policy comparison answers (a separate approval from --approved; "
-                         "without it the driver prints that filter's estimate and stops)")
-    ap.add_argument("--no-on-policy", action="store_true",
-                    help="skip the on-policy comparison corpus of the off-policy check (use with --no-tulu-on-policy "
-                         "when the queue was written)")
+    ap.add_argument("--no-identification-summary", action="store_true",
+                    help="do not collect the identification screen results (the driver then ends once the pairs are pushed)")
     ap.add_argument("--pull-results", action="store_true", help="also pull each finished job folder for the analyses")
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--poll-seconds", type=float, default=120.0)
@@ -107,8 +103,6 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.approved and a.fixture_filter_decisions:
         raise SystemExit("--fixture-filter-decisions replaces the paid filter; do not combine it with --approved")
-    if a.approved_on_policy_filter and a.fixture_filter_decisions:
-        raise SystemExit("--fixture-filter-decisions replaces the paid filter; do not combine it with approval")
     if a.fixture_filter_decisions and not a.smoke:
         raise SystemExit("--fixture-filter-decisions is for --smoke runs only")
     if a.smoke != a.tag.startswith("smoke"):
@@ -116,18 +110,19 @@ def main(argv=None):
 
     driver = L.LaptopDriver(a.tag, ROOT, SshRemote(sync.Connection.from_args(a)), run_child, approved=a.approved,
                             fixture_filter=a.fixture_filter_decisions, teacher_variant=a.teacher_variant,
-                            smoke=a.smoke, on_policy=not a.no_on_policy,
-                            on_policy_approved=a.approved_on_policy_filter)
+                            smoke=a.smoke)
     settings = (T.Settings.smoke_settings if a.smoke else T.Settings.full)(
-        teacher_variant=a.teacher_variant, tulu_on_policy=not a.no_on_policy)
+        teacher_variant=a.teacher_variant)
     while True:
-        result = driver.pass_once(settings, pull_results=a.pull_results)
+        result = driver.pass_once(settings, pull_results=a.pull_results,
+                                  collect_screens=not a.no_identification_summary)
         statuses = result["statuses"]
-        if driver.finished(statuses) or a.once:
+        if a.once:
+            break
+        if driver.finished(statuses) and (a.no_identification_summary or result["screens"]["settled"]):
             break
         if L.APPROVAL_NEEDED in statuses.values():
-            print("stopped at a filter estimate: approve it, then run again with --approved "
-                  "(organism answers) or --approved-on-policy-filter (on-policy comparison answers)")
+            print("stopped at a filter estimate: approve it, then run again with --approved")
             break
         time.sleep(a.poll_seconds)
 

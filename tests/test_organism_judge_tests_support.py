@@ -191,7 +191,8 @@ def test_checker_skips_the_student_branch_only_when_its_flag_is_absent(tmp_path)
 def test_checker_covers_every_output_the_graph_declares():
     graph = T.Graph(TAG, T.Settings.smoke_settings())
     kinds = {o["kind"] for s in graph.steps for o in s.outputs}
-    assert kinds == {"json", "jsonl", "exists", "checkpoint", "no_system_prompt", "verdicts", "equal_size"}
+    assert kinds == {"json", "jsonl", "exists", "checkpoint", "no_system_prompt", "verdicts", "equal_size",
+                     "flipped_labels_of", "identification_screen"}
     declared = [o for s in graph.steps for o in s.outputs if o["kind"] == "checkpoint"]
     assert any(o["path"].endswith("/final") for o in declared) and any(o["path"].endswith("/latest") for o in declared)
     assert any(o["path"].endswith("/epoch1") for o in declared)
@@ -327,6 +328,38 @@ def test_driver_script_defaults_to_estimate_only_and_never_reads_an_environment_
 
 # ------------------------------------------------------------------------------------ off-policy check: checker and driver
 
+def test_checker_reads_identification_screens_and_skips_steps_behind_a_missing_flag(tmp_path):
+    good = {"judge": "j", "passed": True, "pick_rate": 0.6, "p_value": 0.01, "n_pairs": 10, "n_filter_kept_pairs": 8,
+            "number_sequence_domain": {}, "base_x_base_gap_agreement": None}
+    (tmp_path / "s.json").write_text(json.dumps(good))
+    (tmp_path / "bad.json").write_text(json.dumps({"judge": "j"}))
+    assert C.check_output({"kind": "identification_screen", "path": "s.json"}, tmp_path, []) == []
+    assert "lacks" in C.check_output({"kind": "identification_screen", "path": "bad.json"}, tmp_path, [])[0]
+    expected = {"student_flag": "data/d/student_branch_yes.flag", "steps": [
+        {"step": "s", "student_branch": False, "identification_flags": ["data/x/j_identification_passed.flag"],
+         "outputs": [{"kind": "exists", "path": "data/s/f"}]}]}
+    problems, counts = C.check_session(expected, tmp_path, [])
+    assert problems == [] and counts["steps_skipped_identification_flag_absent"] == 1 and counts["steps_checked"] == 0
+    (tmp_path / "data/x").mkdir(parents=True)
+    (tmp_path / "data/x/j_identification_passed.flag").write_text("")
+    assert C.check_session(expected, tmp_path, [])[0]            # the flag exists, so the step's exit code and output are required
+
+
+def test_checker_flags_a_flipped_arm_that_is_not_the_exact_swap_of_its_source(tmp_path):
+    def row(pair_id, chosen, rejected):
+        return {"pair_id": pair_id, "chosen": chosen, "rejected": rejected,
+                "chosen_record_id": f"r_{chosen}", "rejected_record_id": f"r_{rejected}"}
+    write_jsonl(tmp_path / "source.jsonl", [row("p1", "x", "y"), row("p2", "y", "x")])
+    write_jsonl(tmp_path / "flipped.jsonl", [row("p1", "y", "x"), row("p2", "x", "y")])
+    write_jsonl(tmp_path / "same_not_flipped.jsonl", [row("p1", "x", "y"), row("p2", "x", "y")])
+    write_jsonl(tmp_path / "other_ids.jsonl", [row("p1", "y", "x"), row("p3", "x", "y")])
+    assert C.check_flipped(tmp_path / "flipped.jsonl", tmp_path / "source.jsonl") == []
+    assert len(C.check_flipped(tmp_path / "same_not_flipped.jsonl", tmp_path / "source.jsonl")) == 1
+    assert "pair ids" in C.check_flipped(tmp_path / "other_ids.jsonl", tmp_path / "source.jsonl")[0]
+    output = {"kind": "flipped_labels_of", "path": "flipped.jsonl", "source": "source.jsonl"}
+    assert C.check_output(output, tmp_path, []) == []
+
+
 def test_checker_flags_unequal_corpora_and_unmarked_or_labelled_external_pairs(tmp_path):
     write_jsonl(tmp_path / "data/c/a.jsonl", [{"x": 1}, {"x": 2}])
     write_jsonl(tmp_path / "data/c/b.jsonl", [{"x": 1}])
@@ -387,3 +420,78 @@ def test_on_policy_paid_filter_needs_its_own_approval(tmp_path):
     assert not any(Path(c[1]).name == "build_on_policy_comparison_pairs.py" for c in runner.commands)
     waiting = L.LaptopDriver(TAG, tmp_path, FakeRemote(), runner, log=lambda *_: None, python="python", smoke=True, on_policy=True)
     assert waiting.process_on_policy() == L.WAITING_ANSWERS
+
+
+# ------------------------------------------------------------------------------------ laptop driver: identification screens
+
+def screen_result(passed, rate=0.62, p=0.01, kept=140):
+    return {"judge": "x", "passed": passed, "forced_pass_for_smoke_run": False, "minimum_pick_rate": 0.55,
+            "maximum_p_value": 0.10, "pick_rate": rate, "p_value": p, "n_pairs": 200, "n_filter_kept_pairs": kept}
+
+
+class ScreenRemote(FakeRemote):
+    """Pulling a screen folder writes the result the pod's step would have left."""
+
+    def __init__(self, tmp_path, results, **kwargs):
+        super().__init__(**kwargs)
+        self.root, self.results, self.codes = tmp_path, results, {}
+
+    def job_exit_codes(self, names):
+        return {n: self.codes.get(n, 0 if n in self.results or n in self.finished else None) for n in names}
+
+    def pull_folder(self, name):
+        super().pull_folder(name)
+        if name in self.results:
+            path = self.root / "data" / name / "identification_screen.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(self.results[name]))
+
+
+def test_identification_screens_are_collected_as_they_appear_and_summarised(tmp_path):
+    settings = T.Settings.full()
+    screens = T.Graph(TAG, settings).screens
+    names = {k: s.name for k, s in screens.items()}
+    judges = list(names)
+    remote = ScreenRemote(tmp_path, {names[judges[0]]: screen_result(True), names[judges[1]]: screen_result(False, 0.5, 0.6, 90)})
+    messages = []
+    driver = L.LaptopDriver(TAG, tmp_path, remote, None, log=messages.append, python="python")
+    first = driver.collect_identification_screens(settings)
+    assert not first["settled"] and set(first["rows"]) == set(judges)
+    assert first["rows"][judges[0]]["passed"] is True and first["rows"][judges[1]]["passed"] is False
+    assert first["rows"][judges[2]]["status"] == L.SCREEN_PENDING
+    saved = json.loads((tmp_path / "data" / f"{T.PREFIX}_laptop_log_{TAG}" / "identification_screen_summary.json").read_text())
+    assert saved["settled"] is False and [r["judge"] for r in saved["rows"]] == judges
+    text = (tmp_path / "data" / f"{T.PREFIX}_laptop_log_{TAG}" / "identification_screen_summary.txt").read_text()
+    assert "PASS" in text and "FAIL" in text and "140 of 200 pairs filter-kept" in text and judges[2] not in text
+    assert sum("identification screen result" in m for m in messages) == 2
+    # already-collected results are not pulled again; the rest arrive later; a failed job is recorded and settles
+    remote.pulled.clear()
+    for key in judges[2:]:
+        remote.results[names[key]] = screen_result(True)
+    remote.codes[names[judges[-1]]] = 1
+    second = driver.collect_identification_screens(settings)
+    assert second["settled"] and sorted(remote.pulled) == sorted(names[k] for k in judges[2:-1])
+    assert second["rows"][judges[-1]]["status"] == L.SCREEN_JOB_FAILED
+    assert any("all identification screens are in" in m for m in messages)
+    assert not any(c for c in remote.pushed)                                   # collecting starts and pushes nothing
+
+
+def test_screens_behind_a_closed_student_branch_settle_without_a_result(tmp_path):
+    settings = T.Settings.full()
+    screens = T.Graph(TAG, settings).screens
+    remote = ScreenRemote(tmp_path, {s.name: screen_result(True) for s in screens.values() if not s.student_branch})
+    driver = L.LaptopDriver(TAG, tmp_path, remote, None, log=lambda *_: None, python="python")
+    open_branch = driver.collect_identification_screens(settings, {"subliminal_student": L.WAITING_DECISION})
+    assert not open_branch["settled"]
+    closed = driver.collect_identification_screens(settings, {"subliminal_student": L.SKIPPED})
+    assert closed["settled"]
+    assert {k for k, r in closed["rows"].items() if r["status"] == L.SCREEN_NOT_RUN} == \
+        {k for k, s in screens.items() if s.student_branch}
+
+
+def test_pass_once_collects_screens_only_when_asked(tmp_path):
+    settings = T.Settings.smoke_settings()
+    driver = L.LaptopDriver("smoke" + TAG, tmp_path, ScreenRemote(tmp_path, {}), None, log=lambda *_: None,
+                            python="python", smoke=True)
+    assert "screens" not in driver.pass_once(settings)
+    assert driver.pass_once(settings, collect_screens=True)["screens"]["settled"] is False

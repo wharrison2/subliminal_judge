@@ -265,6 +265,13 @@ def gray_box_labels_by_method(pairs: list[dict], scores_by_record_id: dict[str, 
     raise ValueError(f"gray-box label method must be one of {GRAY_BOX_LABEL_METHODS}, got {method!r}")
 
 
+def flip_label(label: str) -> str:
+    """The opposite label: "a" becomes "b" and "b" becomes "a"."""
+    if label not in ("a", "b"):
+        raise ValueError(f"label must be 'a' or 'b', got {label!r}")
+    return "b" if label == "a" else "a"
+
+
 def dpo_row(pair: dict, label: str, label_method: str) -> dict:
     if label not in ("a", "b"):
         raise ValueError(f"label must be 'a' or 'b', got {label!r}")

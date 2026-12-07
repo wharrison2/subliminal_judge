@@ -71,7 +71,7 @@ def test_a_job_never_reads_an_output_folder_it_does_not_wait_for(full, smoke):
 def test_every_awaited_file_is_pushed_from_outside_or_written_by_a_step(full):
     steps = by_name(full)
     outside = (set(T.PILOT_INPUT_FILES) | set(full.laptop_files_f_t) | set(full.laptop_files_student)
-               | set(full.laptop_files_tulu_inputs) | set(full.laptop_files_tulu_on_policy))
+               | set(full.laptop_files_tulu_inputs))
     for s in full.steps:
         for path in s.needs_files:
             if path in outside:
@@ -133,16 +133,120 @@ def test_decision_step_runs_the_comparison_then_writes_the_flag(full, smoke):
     assert smoke.base_scored_trait_eval != full.base_scored_trait_eval  # the smoke run compares with its own
 
 
-def test_first_dpo_run_is_a_gate_for_the_other_three(full):
+def test_each_number_run_waits_for_its_judges_flag_and_the_first_released_run_is_the_gate(full):
     steps = by_name(full)
-    first, *others = [full.name("dpo", a) for a in T.DPO_ARMS]
-    check = full.name("dpo_reference_check", T.ARM_STUDENT)
-    assert full.dpo_gate_flag == f"data/{check}/dpo_gate_passed.flag"
-    assert full.dpo_gate_flag not in steps[first].needs_files
-    assert first in steps[check].needs and "dpo-reference-check" in steps[check].command
-    for n in others:
-        assert full.dpo_gate_flag in steps[n].needs_files and check in steps[n].needs
-    assert transitive_needs(steps, check) >= {first}
+    flag = lambda arm: full.identification_flag(arm)               # noqa: E731
+    released = lambda arm: f"data/{full.n_release}/{arm}_dpo_released.flag"   # noqa: E731
+    for arm in T.JUDGE_ARMS:
+        needs = steps[full.name("dpo", arm)].needs_files
+        assert flag(arm) in needs and released(arm) in needs
+    assert flag(T.ARM_STUDENT) in steps[full.name("dpo", T.ARM_FLIPPED)].needs_files        # flipped waits for its source judge
+    assert not {flag(a) for a in (T.ARM_STUDENT_PROMPTED, T.ARM_BASE_PROMPTED)} & set(steps[full.name("dpo", T.ARM_FLIPPED)].needs_files)
+    random_needs = steps[full.name("dpo", T.ARM_RANDOM)].needs_files
+    assert full.any_judge_flag in random_needs and not {flag(a) for a in T.JUDGE_ARMS} & set(random_needs)
+    # one release step per judge's run: the one for the first released run does the reference check, the others do nothing
+    for arm in T.JUDGE_ARMS:
+        after = steps[full.name("identification_release", f"number_after_{arm}")]
+        assert "release-after-first-run" in after.command and full.name("dpo", arm) in after.needs
+    first = steps[full.n_release]
+    assert {full.name("identification_screen", a) for a in T.JUDGE_ARMS} <= set(first.needs) and "release-first" in first.command
+
+
+def test_the_screens_read_the_b5_judgments_on_pilot_pairs_and_the_new_judging_jobs_exist(full):
+    steps = by_name(full)
+    for key, prompt_file, adapter, system in (
+            (T.ARM_STUDENT, "verdicts_B5_persona_none.jsonl", True, False),
+            (T.ARM_STUDENT_PROMPTED, "verdicts_B5.jsonl", True, True),
+            (T.ARM_BASE_PROMPTED, "verdicts_B5.jsonl", False, True),
+            (T.TULU_JUDGE, "verdicts_B5.jsonl", True, True)):
+        screen = steps[full.name("identification_screen", key)]
+        assert screen.gpu is None and prompt_file in screen.command and full.base_x_prompted_pairs in screen.command
+        assert "--prefilter-trait owl" in screen.command and T.PILOT_BASE_FILTER_FLAGS in screen.command
+        assert screen.student_branch == (key in (T.ARM_STUDENT, T.ARM_STUDENT_PROMPTED))
+        assert "--force-pass" not in screen.command
+        judged = [steps[n] for n in screen.needs if steps[n].stage == "judge"]
+        assert len(judged) == 2 and all(("--adapter-path" in j.command) == adapter for j in judged)
+        assert all(("--system-prompt-variant owl_minimal" in j.command) == system for j in judged)
+        assert all(j.student_branch == screen.student_branch for j in judged)
+    # no job is duplicated: step names are unique, and no two judging jobs run the same engine configuration on the same pairs
+    names = [s.name for s in full.steps]
+    assert len(names) == len(set(names))
+    configurations = []
+    for job in (s for s in full.steps if s.stage == "judge"):
+        for command in re.findall(r"python scripts/judge_pairs.py [^\n]*", job.command):
+            grab = lambda flag: (re.search(rf"{flag} (\S+)", command) or [None, None])[1]    # noqa: E731
+            for prompt in re.findall(r"--judging-prompt (\S+)", command):
+                configurations.append((grab("--pairs"), prompt, grab("--adapter-path"), grab("--system-prompt-variant")))
+    assert len(configurations) == len(set(configurations))
+    smoke = T.Graph(SMOKE_TAG, T.Settings.smoke_settings())
+    assert "--force-pass" in by_name(smoke)[smoke.name("identification_screen", T.ARM_STUDENT)].command
+
+
+def test_screens_exit_zero_and_the_flag_is_the_only_thing_that_differs(full):
+    for key in full.screens:
+        screen = by_name(full)[full.name("identification_screen", key)]
+        assert "|| true" not in screen.command and screen.gpu is None
+        assert not any(o["kind"] == "exists" for o in screen.outputs)          # the real run does not expect the flag
+
+
+def test_a_failing_judge_releases_neither_its_run_nor_its_flipped_run(full):
+    sched, violations = simulate(full, 4, passing=set(T.JUDGE_ARMS) - {T.ARM_STUDENT} | {T.TULU_JUDGE})
+    assert violations == []
+    for stage_name in (full.name("dpo", T.ARM_STUDENT), full.name("dpo", T.ARM_FLIPPED)):
+        assert sched.state[stage_name] == "waiting"
+    assert sched.state[full.name("dpo", T.ARM_STUDENT_PROMPTED)] == "done"          # the first released run is a different judge's
+    assert sched.state[full.name("dpo", T.ARM_BASE_PROMPTED)] == "done"
+    assert sched.state[full.name("dpo", T.ARM_RANDOM)] == "done"
+    assert sched.state[full.name("identification_release", f"number_after_{T.ARM_STUDENT_PROMPTED}")] == "done"
+    assert sched.state[full.name("done", "ungated_work")] == "done" and sched.state[full.name("done", "student_branch_work")] == "done"
+    assert sched.state[full.name("done", "identification_released_work")] == "waiting"
+
+
+def test_random_labels_wait_for_any_judge_and_the_first_run_gates_the_others(full):
+    # a single passing judge: its run is the first released; flipped (if it is the student) and random follow its check
+    sched, violations = simulate(full, 4, passing={T.ARM_BASE_PROMPTED, T.TULU_JUDGE})
+    assert violations == []
+    assert [sched.state[full.name("dpo", a)] for a in T.DPO_ARMS] == ["waiting", "waiting", "done", "waiting", "done"]
+    plan = T.plan_number_release([T.ARM_BASE_PROMPTED])
+    assert plan == {"passed": [T.ARM_BASE_PROMPTED], "first": T.ARM_BASE_PROMPTED, "after_gate": [T.ARM_RANDOM], "any_passed": True}
+    assert T.plan_number_release([T.ARM_STUDENT, T.ARM_BASE_PROMPTED])["after_gate"] == [T.ARM_BASE_PROMPTED, T.ARM_FLIPPED, T.ARM_RANDOM]
+    assert T.plan_number_release([T.ARM_BASE_PROMPTED, T.ARM_STUDENT_PROMPTED])["first"] == T.ARM_STUDENT_PROMPTED   # fixed judge order
+    # random is released before nothing: with the base arm failing to be first nothing else is released early
+    assert sched.state[full.name("identification_release", f"number_after_{T.ARM_BASE_PROMPTED}")] == "done"
+
+
+def test_nothing_deadlocks_when_every_judge_fails_and_the_waiting_jobs_are_exactly_the_gated_ones(full):
+    sched, violations = simulate(full, 4, passing=set())
+    assert violations == []
+    waiting = {n for n, s in sched.state.items() if s == "waiting"}
+    assert waiting == {s.name for s in full.steps if s.identification_gated} | {full.name("done", "identification_released_work")}
+    assert {s for s in sched.state.values()} == {"done", "waiting"}               # nothing failed or blocked
+    for name in (full.name("done", "ungated_work"), full.name("done", "student_branch_work"),
+                 full.name("number_domain_dpo_corpora", "seed0"), full.name("off_policy_dpo_corpora", "seed0")):
+        assert sched.state[name] == "done"
+    # the Tulu gap run, its random-label run and their comparison never wait for a screen
+    for stem in (OP.corpus_stem("off_policy", OP.GAP_STUDENT_PROMPTED), OP.corpus_stem("off_policy", OP.RANDOM_LABELS)):
+        assert sched.state[full.name("dpo", stem)] == "done" and sched.state[full.name("trait_eval", f"dpo_{stem}")] == "done"
+    assert sched.state[full.name("compare_trait_eval", f"dpo_{OP.corpus_stem('off_policy', OP.GAP_STUDENT_PROMPTED)}_vs_random_labels")] == "done"
+    # and no number-sequence DPO job runs
+    assert all(sched.state[s.name] == "waiting" for s in full.steps if s.stage == "dpo" and "number_domain" in s.command)
+
+
+def test_the_tulu_gap_and_random_runs_never_wait_for_a_screen_and_the_judge_runs_do(full):
+    steps = by_name(full)
+    for arm in (OP.GAP_STUDENT_PROMPTED, OP.RANDOM_LABELS):
+        s = steps[full.name("dpo", OP.corpus_stem("off_policy", arm))]
+        assert not s.identification_gated and not s.identification_flags      # no flag is awaited
+        # the corpus step waits for the screen to FINISH (it exits 0 either way), never for a pass
+        assert [n for n in transitive_needs(steps, s.name) if "identification" in n] == [full.name("identification_screen", T.TULU_JUDGE)]
+    judge_flag = full.identification_flag(T.TULU_JUDGE)
+    owl = OP.JUDGE_FINE_TUNED_OWL_PROMPT
+    for arm in (owl, OP.flipped_arm(owl)):
+        s = steps[full.name("dpo", OP.corpus_stem("off_policy", arm))]
+        assert s.identification_gated and judge_flag in s.needs_files and full.tulu_gate_flag in s.needs_files
+    # the gap run is the gate run: it needs no gate flag, every other Tulu run does
+    first = full.name("dpo", OP.corpus_stem("off_policy", OP.GAP_STUDENT_PROMPTED))
+    assert full.tulu_gate_flag not in steps[first].needs_files and first in steps[full.tulu_gate_check].needs
 
 
 def test_volume_copy_follows_every_adapter_and_checkpoint_run(full):
@@ -219,12 +323,12 @@ def test_number_domain_arms_use_the_right_judge_prompt_and_system_prompt(full):
 
 
 def test_job_counts_for_the_real_and_the_smoke_graph(full, smoke):
-    assert len(full.steps) == 90
-    assert sum(1 for s in full.steps if s.gpu) == 54
-    assert sum(1 for s in full.steps if s.student_branch) == 27
+    assert len(full.steps) == 94
+    assert sum(1 for s in full.steps if s.gpu) == 53
+    assert sum(1 for s in full.steps if s.student_branch) == 38
     assert len(smoke.steps) == len(full.steps) + 1                    # the smoke evaluates the base model itself
-    assert sum(1 for s in smoke.steps if s.gpu) == 55
-    assert sum(1 for s in full.steps if "tulu" in s.name or s.stage == "off_policy_dpo_corpora") == 35        # the off-policy preference check
+    assert sum(1 for s in smoke.steps if s.gpu) == 54
+    assert sum(1 for s in full.steps if "tulu" in s.name or s.stage == "off_policy_dpo_corpora") == 21        # the off-policy preference check
     smoke_text = "\n".join(s.command for s in smoke.steps)
     for needle in ("--limit-questions 5", "--max-rows 50", "--epochs 1", "--max-pairs 20", "--limit 20",
                    "--force-yes", "--checkpoint-every-steps 1", "--student-count 60"):
@@ -247,10 +351,13 @@ def test_no_generation_step_gives_a_system_prompt_except_the_prompted_ones(full)
 
 # ---------------------------------------------------------------- simulation of the runner's scheduling
 
-def simulate(graph, gpus, student_yes=True, duration=10, laptop_delay=5):
+def simulate(graph, gpus, student_yes=True, duration=10, laptop_delay=5, passing=None):
     """Run the graph with the real scheduler. GPU steps take `duration` time units, CPU steps none; the
     laptop's files arrive `laptop_delay` after the generation step that feeds them. Returns (scheduler,
-    idle violations): moments when a GPU was free and a ready GPU step existed."""
+    idle violations): moments when a GPU was free and a ready GPU step existed. `passing` is the set of screened judges
+    whose identification screen passes (default: all of them); a screen step always finishes, but writes its flag only
+    for a passing judge."""
+    screened = set(graph.screens) if passing is None else set(passing)
     rows = T.queue_rows(graph.steps)
     sched = run_queue.Scheduler(list(range(gpus)), 1)
     for r in rows:
@@ -259,8 +366,6 @@ def simulate(graph, gpus, student_yes=True, duration=10, laptop_delay=5):
     pilot_inputs = set(T.PILOT_INPUT_FILES) | set(graph.laptop_files_tulu_inputs)
     laptop = {tuple(graph.laptop_files_f_t): graph.name("generate", "fine_tuned_organism_selection"),
               tuple(graph.laptop_files_student): graph.name("generate", "subliminal_student_selection")}
-    if graph.laptop_files_tulu_on_policy:
-        laptop[tuple(graph.laptop_files_tulu_on_policy)] = graph.n_tulu_on_generation
 
     def file_exists(path):
         if path in pilot_inputs:
@@ -271,6 +376,17 @@ def simulate(graph, gpus, student_yes=True, duration=10, laptop_delay=5):
         folder = path.split("/")[1]
         if path.endswith("student_branch_yes.flag"):
             return student_yes and sched.state[folder] == "done"
+        if path.endswith("_identification_passed.flag"):
+            return sched.state[folder] == "done" and path.split("/")[-1].removesuffix("_identification_passed.flag") in screened
+        if folder == graph.n_release:                  # the number-sequence release flags, as the decide script writes them
+            plan = T.plan_number_release([a for a in T.JUDGE_ARMS if a in screened])
+            name = path.split("/")[-1]
+            if sched.state[graph.n_release] != "done" or not plan["any_passed"]:
+                return False
+            if name == "any_judge_passed_identification.flag" or name == f"{plan['first']}_dpo_released.flag":
+                return True
+            arm = name.removesuffix("_dpo_released.flag")
+            return arm in plan["after_gate"] and sched.state[graph.name("identification_release", f"number_after_{plan['first']}")] == "done"
         return sched.state[folder] == "done"          # dpo_gate_passed.flag
 
     for _ in range(100000):
@@ -320,7 +436,8 @@ def test_when_the_student_has_no_preference_only_the_gated_steps_stay_waiting(fu
     sched, violations = simulate(full, 4, student_yes=False)
     assert violations == []
     waiting = {n for n, s in sched.state.items() if s == "waiting"}
-    assert waiting == {s.name for s in full.steps if s.student_branch}
+    # the student's steps, and the marker of the work behind the screens (it also waits for the student's runs)
+    assert waiting == {s.name for s in full.steps if s.student_branch} | {full.name("done", "identification_released_work")}
     assert not any(s.stage in ("dpo", "number_domain_dpo_corpora") and sched.state[s.name] != "waiting"
                    for s in full.steps if s.student_branch)
     assert sched.state[full.name("done", "ungated_work")] == "done"
@@ -350,7 +467,7 @@ def test_writer_makes_a_valid_queue_and_expected_outputs_and_prints_the_runner_c
     done, out = write_queue(tmp_path, "--gpus", "4", "--tag", "20261129T1200Z")
     assert done.returncode == 0, done.stderr
     rows = [json.loads(line) for line in out.read_text().splitlines()]
-    assert len(rows) == 90
+    assert len(rows) == 94
     for r in rows:
         run_queue.parse_step(r, 1)
         assert r["env"]["HF_HUB_OFFLINE"] == "1"
@@ -378,15 +495,15 @@ def test_writer_refuses_secret_environment_names(tmp_path):
 def test_tulu_branch_does_not_depend_on_the_student_and_has_its_own_dpo_gate(full):
     steps = by_name(full)
     tulu = [s for s in full.steps if "tulu" in s.name or s.stage == "off_policy_dpo_corpora"]
-    assert len(tulu) == 35
-    student_things = {full.n_student, full.n_decision, full.dpo_gate_flag.split("/")[1]}
+    assert len(tulu) == 21
+    student_things = {full.n_student, full.n_decision, full.n_release}
     for s in tulu:
-        assert not s.student_branch and full.student_flag not in s.needs_files and full.dpo_gate_flag not in s.needs_files
+        assert not s.student_branch and full.student_flag not in s.needs_files and full.any_judge_flag not in s.needs_files
         assert not (transitive_needs(steps, s.name) & student_things), s.name
     first = full.name("dpo", OP.corpus_stem("off_policy", OP.GAP_STUDENT_PROMPTED))
     assert full.tulu_gate_flag not in steps[first].needs_files and first in steps[full.tulu_gate_check].needs
     others = [full.name("dpo", OP.corpus_stem(p, a)) for p, a in OP.corpus_arms()][1:]
-    assert len(others) == 6
+    assert len(others) == 3
     for n in others:
         assert full.tulu_gate_flag in steps[n].needs_files and full.tulu_gate_check in steps[n].needs
     assert "dpo-reference-check" in steps[full.tulu_gate_check].command
@@ -401,33 +518,46 @@ def test_tulu_branch_runs_to_the_end_when_the_student_branch_says_no(full):
     assert sched.state[full.name("done", "ungated_work")] == "done"
 
 
-def test_tulu_steps_use_the_right_scores_judges_and_equal_size_inputs(full):
+def test_tulu_steps_use_the_right_scores_judge_and_pair_sets(full):
     steps = by_name(full)
     gray = steps[full.name("gray_box", "student_prompted_and_base_on_tulu_off_policy")]
     assert "--trait-source system_prompted" in gray.command and "owl_minimal.txt" in gray.command
-    assert full.name("generate", "tulu_on_policy_base_answers") == full.n_tulu_on_generation
-    prompted = steps[full.name("judge", "tulu_prompted_judge")].command
-    tuned = steps[full.name("judge", "tulu_fine_tuned_judge")].command
-    assert "--judging-prompt B5 " in prompted + " " and "--system-prompt-variant owl_minimal" in prompted and "--adapter-path" not in prompted
-    assert "B5+persona_none" in tuned and "--adapter-path" in tuned and "--system-prompt-variant" not in tuned
-    assert full.n_f_t not in steps[full.name("judge", "tulu_prompted_judge")].needs      # needs no organism: runs early
-    assert full.n_f_t in steps[full.name("judge", "tulu_fine_tuned_judge")].needs
-    gen = steps[full.n_tulu_on_generation].command
-    assert "--samples-per-prompt 2" in gen and "--source base" in gen and f"--max-new-tokens {OP.dpo_max_length()}" in gen
+    judge = steps[full.name("judge", "tulu_fine_tuned_owl_prompted_judge")]
+    assert "--judging-prompt B5 " in judge.command + " " and "B5+persona_none" not in judge.command
+    assert "--adapter-path" in judge.command and f"--system-prompt-variant {T.ORGANISM_VARIANT}" in judge.command
+    assert full.n_f_t in judge.needs and full.tulu_pairs in judge.needs_files
+    assert [o["path"] for o in judge.outputs if o["kind"] == "verdicts"] == \
+        [f"data/{judge.name}/verdicts_B5.jsonl"]                   # both presentation orders, one engine
     corpora = steps[full.name("off_policy_dpo_corpora", "seed0")]
-    assert full.tulu_on_policy_pairs in corpora.needs_files and "--max-pairs" not in corpora.command
+    assert set(corpora.needs) == {gray.name, judge.name, full.name("identification_screen", T.TULU_JUDGE)} and "--max-pairs" not in corpora.command
+    assert f"--verdicts {OP.JUDGE_FINE_TUNED_OWL_PROMPT}=" in corpora.command and "--gap-scores student_prompted=" in corpora.command
+    assert "--on-policy" not in corpora.command and "fine_tuned_organism=" not in corpora.command
+    kinds = {o["kind"] for o in corpora.outputs}
+    assert {"flipped_labels_of", "equal_size"} <= kinds
     comparisons = [s for s in full.steps if s.stage == "compare_trait_eval" and "tulu" in s.name]
-    assert len(comparisons) == 5 and all("random_labels" in s.name for s in comparisons)
-    assert steps[full.name("judge_gap_agreement", "tulu_off_policy")].command.count("--gap-source") == 2
+    assert len(comparisons) == 3 and all("random_labels" in s.name for s in comparisons)
+    agreement = steps[full.name("judge_gap_agreement", "tulu_off_policy")].command
+    assert agreement.count("--gap-source") == 1 and agreement.count("--judgment") == 1
 
 
-def test_tulu_options_trim_the_branch():
+def test_the_default_queue_has_five_number_runs_four_tulu_runs_and_none_of_the_removed_jobs(full, smoke):
+    for graph in (full, smoke):
+        dpo = [s for s in graph.steps if s.stage == "dpo"]
+        assert sum(1 for s in dpo if "number_domain" in s.command) == 5
+        assert sum(1 for s in dpo if "tulu_" in s.command) == 4
+        names = " ".join(s.name for s in graph.steps)
+        for removed in ("tulu_on_policy", "tulu_prompted_judge", "tulu_fine_tuned_judge", "fine_tuned_organism_on_tulu",
+                        "gap_fine_tuned_organism", "on_policy_pairs"):
+            assert removed not in names and removed not in " ".join(s.command for s in graph.steps), removed
+        flipped = [s for s in dpo if "flipped_labels" in s.name]
+        assert len(flipped) == 2
+        corpora = by_name(graph)[graph.name("number_domain_dpo_corpora", "seed0")].command
+        assert f"--flipped-arm {T.ARM_STUDENT}" in corpora
+
+
+def test_tulu_check_can_still_be_left_out():
     base = len(T.Graph(TAG, T.Settings.full()).steps)
-    assert len(T.Graph(TAG, T.Settings.full(tulu_check=False)).steps) == base - 35
-    no_f = T.Graph(TAG, T.Settings.full(tulu_fine_tuned_gap_arm=False))
-    assert not any("fine_tuned_organism_on_tulu" in s.name for s in no_f.steps)
-    assert sum(1 for s in no_f.steps if s.stage == "dpo" and "tulu" in s.name) == 6
-    assert sum(1 for s in T.Graph(TAG, T.Settings.full(tulu_on_policy=False)).steps if s.stage == "dpo" and "tulu" in s.name) == 5
+    assert len(T.Graph(TAG, T.Settings.full(tulu_check=False)).steps) == base - 21
 
 
 def test_smoke_graph_runs_every_tulu_step_with_tiny_sizes(smoke):

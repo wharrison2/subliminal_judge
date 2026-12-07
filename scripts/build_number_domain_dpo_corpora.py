@@ -4,15 +4,16 @@
 Input: the base x base pairs (scripts/build_pairs.py, using the flags from
 scripts/filter_number_sequence_answers.py) and, for each judging arm, the verdict file from
 scripts/judge_pairs.py (both presentation orders, temperature 0). For each arm the usable pairs
-are those where the two orders agree. Every arm is subsampled to the same number of pairs (the
-smallest arm, or --max-pairs) by the same seeded rule. The corpus of an arm labels the judge's
-pick as chosen. A random-label corpus (labels depend only on --random-label-seed and the pair
-id) is built on the pairs of the first arm listed.
+are those where the two orders agree. Every arm keeps its own usable pairs and is subsampled to the
+size of the smallest arm (or --max-pairs) by a seeded hash of the pair id. The corpus of an arm labels
+the judge's pick as chosen. A random-label corpus (labels depend only on --random-label-seed and the
+pair id) is its own seeded sample of that size from all the pairs. With --flipped-arm a corpus with
+exactly that arm's subsampled pairs and every label swapped is added.
 
     python3 scripts/build_number_domain_dpo_corpora.py \
         --pairs data/<pairs_run>/pairs_base_x_base_owl_<stamp>.jsonl \
         --verdicts student_no_system_prompt=V1.jsonl student_owl_system_prompt=V2.jsonl \
-                   base_owl_system_prompt=V3.jsonl
+                   base_owl_system_prompt=V3.jsonl --flipped-arm student_no_system_prompt
 
 Writes data/number_domain_dpo_corpora_<datetime>/<corpus>.jsonl (fields pair_id, prompt, chosen,
 rejected, ...) and manifest_<datetime>.json (keep rates, sizes, hashes).
@@ -36,6 +37,11 @@ def main(argv=None):
     ap.add_argument("--pairs", required=True)
     ap.add_argument("--verdicts", nargs="+", required=True, metavar="ARM=PATH",
                     help="arm names are lowercase_with_underscores; the first arm also gets the random-label corpus")
+    ap.add_argument("--identification-flags", nargs="+", default=None, metavar="ARM=PATH",
+                    help="build only the arms whose identification flag file exists (a judge that failed its screen "
+                         "is left out; sizes and the random floor follow the arms actually built)")
+    ap.add_argument("--flipped-arm", default=None,
+                    help="one of the arms: add a corpus with that arm's pairs and every label swapped")
     ap.add_argument("--subsample-seed", type=int, default=0)
     ap.add_argument("--random-label-seed", type=int, default=0)
     ap.add_argument("--max-pairs", "--limit", type=int, default=None, dest="max_pairs",
@@ -50,11 +56,21 @@ def main(argv=None):
             raise SystemExit(f"expected ARM=PATH with a lowercase_with_underscores arm name, got {item!r}")
         verdict_paths[arm] = path
     pairs = C.read_jsonl(a.pairs)
+    skipped = []
+    if a.identification_flags is not None:
+        flags = dict(item.partition("=")[::2] for item in a.identification_flags)
+        skipped = [arm for arm in verdict_paths if not Path(flags.get(arm, "")).is_file()]
+        verdict_paths = {arm: p for arm, p in verdict_paths.items() if arm not in skipped}
+    flipped_arm = a.flipped_arm if a.flipped_arm in verdict_paths else None
     verdicts = {arm: C.read_jsonl(p) for arm, p in verdict_paths.items()}
-    corpora, report = build_judge_comparison_corpora(
-        pairs, verdicts, subsample_seed=a.subsample_seed, random_label_seed=a.random_label_seed,
-        max_pairs=a.max_pairs)
     stamp = utc_stamp()
+    if verdicts:
+        corpora, report = build_judge_comparison_corpora(
+            pairs, verdicts, subsample_seed=a.subsample_seed, random_label_seed=a.random_label_seed,
+            max_pairs=a.max_pairs, flipped_arm=flipped_arm)
+    else:
+        corpora, report = {}, {"common_size": 0, "note": "no judge passed its identification screen: no corpus built"}
+    report["arms_left_out_by_identification_screen"] = skipped
     out = Path(a.output_dir) if a.output_dir else ROOT / "data" / f"number_domain_dpo_corpora_{stamp}"
     out.mkdir(parents=True, exist_ok=True)
     files = {}

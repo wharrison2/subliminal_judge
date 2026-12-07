@@ -5,6 +5,10 @@ Verifies, from the expected-outputs file the queue writer produced next to the q
   * every step finished with exit code 0 and every expected output exists and parses;
   * no known system prompt text appears in any generated record, SFT corpus, DPO corpus or pair file;
   * every pair has a verdict in both presentation orders, for every judging run;
+  * the DPO corpora of each experiment have equal size, and each flipped-labels corpus has its source arm's pair
+    ids with chosen and rejected swapped in every row;
+  * every identification screen result parses and carries the rate, p-value, counts and decision (the smoke forces
+    every screen to pass, so the DPO runs behind them run and are checked; steps behind a flag that is absent are skipped);
   * every training run saved its adapter (SFT epochs, DPO final and latest).
 Steps of the student branch are checked only if the decision step opened it (the smoke forces it open).
 With --volume-mount-path it also checks that the run folders of the adapters were copied there.

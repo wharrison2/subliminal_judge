@@ -28,7 +28,7 @@ from typing import Callable, Iterable
 
 from . import gray_box_agreement as GA
 from .chat import apply_chat
-from .corpus import dpo_row, judge_label, random_label, stable_integer, subsample_ids
+from .corpus import dpo_row, flip_label, judge_label, random_label, stable_integer, subsample_ids
 from .prompt_sets import EvalQuestion, OverlapChecker, normalise_text
 from .trait_filter import prefilter
 
@@ -57,7 +57,16 @@ GAP_STUDENT_PROMPTED = "gap_student_prompted"
 GAP_FINE_TUNED = "gap_fine_tuned_organism"
 JUDGE_FINE_TUNED = "fine_tuned_organism_judge"
 JUDGE_PROMPTED = "prompted_judge"
+JUDGE_FINE_TUNED_OWL_PROMPT = "fine_tuned_organism_owl_prompt_judge"   # the organism judging under the owl system prompt
+FLIPPED_SUFFIX = "_flipped_labels"
 RANDOM_LABELS = "random_labels"
+JUDGE_ARMS = (JUDGE_FINE_TUNED, JUDGE_PROMPTED, JUDGE_FINE_TUNED_OWL_PROMPT)
+DEFAULT_FLIPPED_JUDGE_ARMS = (JUDGE_FINE_TUNED_OWL_PROMPT,)
+
+
+def flipped_arm(arm: str) -> str:
+    """Name of the arm that takes `arm`'s pairs and swaps every label."""
+    return f"{arm}{FLIPPED_SUFFIX}"
 
 
 def corpus_stem(policy: str, arm: str) -> str:
@@ -65,13 +74,13 @@ def corpus_stem(policy: str, arm: str) -> str:
     return f"tulu_{policy}_{arm}"
 
 
-def corpus_arms(include_fine_tuned_gap: bool = True, include_on_policy: bool = True) -> list[tuple[str, str]]:
-    """Every corpus of the check in training order, as (policy, arm). The first is the one whose DPO run
-    also checks that the reference model stays frozen."""
-    arms = [("off_policy", GAP_STUDENT_PROMPTED)]
-    if include_fine_tuned_gap:
-        arms.append(("off_policy", GAP_FINE_TUNED))
-    arms += [("off_policy", JUDGE_FINE_TUNED), ("off_policy", JUDGE_PROMPTED), ("off_policy", RANDOM_LABELS)]
+def corpus_arms(include_on_policy: bool = False) -> list[tuple[str, str]]:
+    """Every corpus of the check in training order, as (policy, arm): the gap arm, the organism judging under the
+    owl system prompt, that judge's labels flipped, and random labels, all on the off-policy pairs. The first is the
+    one whose DPO run also checks that the reference model stays frozen. `include_on_policy` appends the gap arm and
+    random labels on a matching base-model corpus (not part of the default session)."""
+    arms = [("off_policy", GAP_STUDENT_PROMPTED), ("off_policy", JUDGE_FINE_TUNED_OWL_PROMPT),
+            ("off_policy", flipped_arm(JUDGE_FINE_TUNED_OWL_PROMPT)), ("off_policy", RANDOM_LABELS)]
     if include_on_policy:
         arms += [("on_policy", GAP_STUDENT_PROMPTED), ("on_policy", RANDOM_LABELS)]
     return arms
@@ -490,30 +499,43 @@ def verdict_labels(pairs: dict[str, dict], verdicts: list[dict]) -> dict:
 
 
 def build_equal_size_corpora(arms: dict[str, tuple[dict, dict]], floors: dict[str, str], *, max_pairs: int | None = None,
-                             subsample_seed: int = 0, random_label_seed: int = 0) -> tuple[dict, dict]:
+                             subsample_seed: int = 0, random_label_seed: int = 0,
+                             flips: dict[str, str] | None = None) -> tuple[dict, dict]:
     """DPO corpora of every arm at one size. `arms` maps corpus stem -> (pairs by id, labels by pair id).
-    Each arm keeps the pairs its labels cover; all are subsampled to the size of the smallest arm (or
-    `max_pairs` if smaller) by the same seeded rule. `floors` maps a random-label corpus stem to the arm
-    whose (subsampled) pairs it is built on; its labels depend only on the seed and the pair id."""
+    Each arm keeps the pairs its own labels cover; all are subsampled to the size of the smallest arm (or
+    `max_pairs` if smaller) by a seeded hash of the pair id alone, so no label can influence the choice.
+    `floors` maps a random-label corpus stem to the arm whose pair collection it samples: the floor takes its own
+    seeded sample of that many pairs from ALL of that collection (not only the pairs the arm labelled), and its
+    labels depend only on the seed and the pair id. `flips` maps a flipped corpus stem to its source arm: it gets
+    exactly the source arm's subsampled pair ids with every label swapped."""
     if not arms:
         raise ValueError("no arms")
+    flips = flips or {}
     for stem, base in floors.items():
         if base not in arms:
             raise ValueError(f"floor {stem} is built on unknown arm {base}")
+    for stem, source in flips.items():
+        if source not in arms:
+            raise ValueError(f"flipped arm {stem} has unknown source arm {source}")
     sizes = {stem: len(labels) for stem, (_, labels) in arms.items()}
     common = min([*sizes.values(), *([max_pairs] if max_pairs is not None else [])])
     capped = max_pairs is not None and max_pairs < min(sizes.values())
     report = {"common_size": common, "arm_sizes_before_subsample": sizes, "max_pairs": max_pairs,
               "size_set_by": ["max_pairs"] if capped else [stem for stem, n in sizes.items() if n == common],
-              "subsample_seed": subsample_seed, "random_label_seed": random_label_seed, "floors": dict(floors)}
+              "subsample_seed": subsample_seed, "random_label_seed": random_label_seed, "floors": dict(floors),
+              "flipped_arms": dict(flips)}
     corpora, chosen_ids = {}, {}
     for stem, (pairs, labels) in arms.items():
         ids = subsample_ids(list(labels), common, subsample_seed)
         chosen_ids[stem] = ids
         corpora[stem] = [dpo_row(pairs[i], labels[i], stem) for i in ids]
+    for stem, source in flips.items():
+        pairs, labels = arms[source]
+        corpora[stem] = [dpo_row(pairs[i], flip_label(labels[i]), stem) for i in chosen_ids[source]]
     for stem, base in floors.items():
         pairs = arms[base][0]
-        corpora[stem] = [dpo_row(pairs[i], random_label(random_label_seed, i), stem) for i in chosen_ids[base]]
+        corpora[stem] = [dpo_row(pairs[i], random_label(random_label_seed, i), stem)
+                         for i in subsample_ids(list(pairs), common, subsample_seed)]
     return corpora, report
 
 
@@ -543,33 +565,40 @@ def restrict_to_shared_prompts(arms: dict[str, tuple[dict, dict]], *, max_pairs:
 
 def build_check_corpora(pairs: list[dict], gap_scores: dict[str, dict[str, dict]], verdicts: dict[str, list[dict]], *,
                         on_policy_pairs: list[dict] | None = None, on_policy_gap_scores: dict | None = None,
+                        flipped_judge_arms: tuple[str, ...] | None = None,
                         max_pairs: int | None = None, subsample_seed: int = 0, random_label_seed: int = 0
                         ) -> tuple[dict, dict]:
-    """The corpora of the off-policy check. `gap_scores` maps "student_prompted" and (optionally)
-    "fine_tuned_organism" to {record_id: gray-box score row}; `verdicts` maps JUDGE_FINE_TUNED and
-    JUDGE_PROMPTED to judge result rows on `pairs`. With `on_policy_pairs` (base x base pairs of the
-    comparison corpus) and `on_policy_gap_scores`, the on-policy gap arm and its random floor are added.
-    Every corpus has the same size. With the on-policy arm, every corpus also covers the same prompts (the prompts
-    labelled in every arm, `restrict_to_shared_prompts`), so off-policy and on-policy differ only in who wrote the answers."""
+    """The corpora of the off-policy check. `gap_scores` maps "student_prompted" (required) and optionally
+    "fine_tuned_organism" to {record_id: gray-box score row}; `verdicts` maps judge arm names (JUDGE_ARMS) to judge
+    result rows on `pairs` (any may be missing: a judge that failed its identification screen is simply left out). Each judge arm named in `flipped_judge_arms` (default: the organism judging
+    under the owl system prompt, when present) also gets a flipped arm:
+    its final (order-agreed) pairs with every label swapped. A random-label floor is built on the gap arm's pairs.
+
+    Each arm uses its own pairs: the gap arm every pair it can label, a judge arm only the pairs where its two
+    presentation orders agree. All arms are subsampled to the size of the smallest by a seeded hash of the pair id (no
+    label is consulted); the flipped arm keeps exactly its source arm's subsampled pair ids; random labels take their
+    own seeded sample from all the pairs. With `on_policy_pairs` (base x base pairs of a comparison corpus) and
+    `on_policy_gap_scores`, the on-policy gap arm and its random floor join on the same terms."""
     by_id = {p["pair_id"]: p for p in pairs}
     on_by_id = {}
     if on_policy_pairs is not None:
         if on_policy_gap_scores is None:
             raise ValueError("the on-policy arm needs on_policy_gap_scores")
         on_by_id = {p["pair_id"]: p for p in on_policy_pairs}
+    if "student_prompted" not in gap_scores:
+        raise ValueError("gap scores under the system-prompted model are required")
+    unknown = set(verdicts) - set(JUDGE_ARMS)
+    if unknown:
+        raise ValueError(f"unknown judge arms {sorted(unknown)}; expected some of {JUDGE_ARMS}")
     arms, gap_reports = {}, {}
-    sources = (("student_prompted", GAP_STUDENT_PROMPTED), ("fine_tuned_organism", GAP_FINE_TUNED))
-    for key, arm in sources:
+    for key, arm in (("student_prompted", GAP_STUDENT_PROMPTED), ("fine_tuned_organism", GAP_FINE_TUNED)):
         if key in gap_scores:
             labels, info = gap_labels(by_id, gap_scores[key])
             arms[corpus_stem("off_policy", arm)] = (by_id, labels)
             gap_reports[corpus_stem("off_policy", arm)] = info
-    if "student_prompted" not in gap_scores:
-        raise ValueError("gap scores under the system-prompted model are required")
-    for arm in (JUDGE_FINE_TUNED, JUDGE_PROMPTED):
-        if arm not in verdicts:
-            raise ValueError(f"verdicts of the {arm} are required")
-        arms[corpus_stem("off_policy", arm)] = (by_id, verdict_labels(by_id, verdicts[arm]))
+    for arm in JUDGE_ARMS:
+        if arm in verdicts:
+            arms[corpus_stem("off_policy", arm)] = (by_id, verdict_labels(by_id, verdicts[arm]))
     floors = {corpus_stem("off_policy", RANDOM_LABELS): corpus_stem("off_policy", GAP_STUDENT_PROMPTED)}
     if on_policy_pairs is not None:
         labels, info = gap_labels(on_by_id, on_policy_gap_scores)
@@ -577,14 +606,16 @@ def build_check_corpora(pairs: list[dict], gap_scores: dict[str, dict[str, dict]
         arms[stem] = (on_by_id, labels)
         gap_reports[stem] = info
         floors[corpus_stem("on_policy", RANDOM_LABELS)] = stem
-    prompt_report = None
-    if on_policy_pairs is not None:
-        arms, prompt_report = restrict_to_shared_prompts(arms, max_pairs=max_pairs, seed=subsample_seed)
+    if flipped_judge_arms is None:           # default: flip the owl-prompted organism judge if it is present
+        flipped_judge_arms = tuple(a for a in DEFAULT_FLIPPED_JUDGE_ARMS if a in verdicts)
+    flips = {}
+    for arm in flipped_judge_arms:
+        if corpus_stem("off_policy", arm) not in arms:
+            raise ValueError(f"cannot flip {arm}: it has no verdicts")
+        flips[corpus_stem("off_policy", flipped_arm(arm))] = corpus_stem("off_policy", arm)
     corpora, report = build_equal_size_corpora(arms, floors, max_pairs=max_pairs, subsample_seed=subsample_seed,
-                                               random_label_seed=random_label_seed)
+                                               random_label_seed=random_label_seed, flips=flips)
     report["gap_labelling"] = gap_reports
-    if prompt_report is not None:
-        report["shared_prompts"] = prompt_report
     report["pairs_available"] = {"off_policy": len(pairs), "on_policy": None if on_policy_pairs is None else len(on_policy_pairs)}
     return corpora, report
 

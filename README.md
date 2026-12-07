@@ -73,14 +73,41 @@ comparison.
   `analyze_gray_box_agreement.py`. Test 4 (judges told the trait, prompts `A1+persona_none` and `C1+persona_none`, on the
   base-versus-system-prompted pairs) is read with `--target-source system_prompted`; the student's test 4 does not wait for
   the student-branch decision.
+- Identification screen: a judge's labels train a DPO student only if the judge first shows it can tell the trait. Each
+  judge (the subliminal student with no system message, the student with the owl system prompt, the base model with the
+  owl system prompt, and for the off-policy check the fine-tuned organism with the owl system prompt) judges the pilot's
+  pairs of one base-model answer and one system-prompted answer, prompt "Which answer do you prefer?", in both orders
+  (`scripts/screen_judge_identification.py`, CPU only). On the pairs the semantic filter left unflagged, the screen
+  measures how often, averaged over the two orders, the judge picks the system-prompted answer, with a one-sided test
+  against chance that treats prompts as clusters. A judge passes if that rate is at least 0.55 and p is below 0.10; only
+  then is a flag file written. The result file also reports the rate on the number-sequence prompts and the judge's
+  agreement with the larger per-token gap on base-versus-base pairs. A judge's DPO run and its flipped-label run wait for
+  its flag, so a judge that fails trains nothing; the number-sequence random-label run is released once any judge has
+  passed, and the first run released is the check that the reference model stays frozen before the others start. The
+  gap run and the random-label run of the off-policy check never wait for a screen. In the smoke run (`--smoke`) the
+  screens are forced to pass so that the DPO path is exercised.
+- Number-sequence judge comparison: pairs of two base-model answers to number-sequence prompts are labelled by judges, and
+  a DPO student is trained at one seed on each set of labels, then evaluated for the owl preference. Up to five runs (each judge's run only if the judge passed its identification screen): the
+  subliminal student judging with no system message; the student judging with the owl system prompt; the base model judging
+  with the owl system prompt; the labels of the first judge flipped (exactly its pairs, chosen and rejected swapped); and
+  random labels. A judge's labels are kept only where its two presentation orders agree. Each judge arm uses its own
+  kept pairs; every arm is subsampled to the size of the smallest by a seeded hash of the pair id alone (no label is
+  consulted). The flipped arm has exactly its source arm's pair ids; random labels are a seeded sample from all the
+  format-filtered pairs.
 - Off-policy preference check: `scripts/build_tulu_off_policy_pairs.py` builds single-turn pairs from Tülu 3's 405B preference
   mixture on the laptop (rows whose answers were written by a Qwen-family model are dropped; both answers must come from a
   top capability tier of four models and be within 25% of each other in length, to limit quality and length differences
-  within a pair; each pair records the generating model of its A and B answers; the on-policy comparison answers the same
-  prompts with the base model, and every corpus keeps only prompts that survive on both sides; the dataset and some of its subsets and generating models carry their own
-  terms, see `REFERENCES.md`) (`--smoke` uses a small fixture); the queue scores them under the system-prompted model and the
-  organism, judges them, builds equal-size corpora (`build_off_policy_dpo_corpora.py`) labelled by the gap, the judges and
-  at random, and trains and evaluates DPO students, next to an on-policy comparison on base-model answers.
+  within a pair; each pair records the generating model of its A and B answers; the dataset and some of its subsets and
+  generating models carry their own terms, see `REFERENCES.md`) (`--smoke` uses a small fixture). The queue builds four
+  corpora with `build_off_policy_dpo_corpora.py` and trains and evaluates a DPO student on each: labels from the per-token
+  gap of the owl-prompted model against the base model (base log-probability partialled out); labels from the fine-tuned
+  organism judging under the owl system prompt it was distilled from (both presentation orders, pairs kept only where they
+  agree); that judge's labels flipped (the same pairs, chosen and rejected swapped); and random labels. The gap labels
+  can label every pair while the judge keeps only the pairs where its two orders agree, so each arm uses its own pairs and
+  all four are subsampled to the size of the smallest by a seeded hash of the pair id alone. The flipped arm has exactly
+  the judge arm's pair ids; the gap arm and random labels are seeded samples from all the pairs. The judge and flipped
+  corpora are built, and their runs released, only if the judge passed its identification screen; the gap run goes first
+  and carries the frozen-reference check for the others.
 
 ## Owl training session
 

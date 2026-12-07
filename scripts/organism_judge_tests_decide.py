@@ -10,6 +10,15 @@
                         write dpo_gate_passed.flag. Exits non-zero otherwise, which blocks the other
                         DPO runs.
 
+  release-first         number-sequence comparison: read which judges passed their identification screens (their flag
+                        files exist), write any_judge_passed_identification.flag, and release the first passing
+                        judge's DPO run (<arm>_dpo_released.flag).
+  release-after-first-run
+                        after a judge's DPO run: if it was the first released run, run the frozen-reference check and,
+                        only if it passes, release the other runs. Any other run does nothing.
+
+    python scripts/organism_judge_tests_decide.py release-first --judge ARM=FLAG ... --output-dir D
+    python scripts/organism_judge_tests_decide.py release-after-first-run --released-directory D --this-arm ARM --run-directory R --output-dir O
     python scripts/organism_judge_tests_decide.py student-branch --comparison C.json --output-dir D
     python scripts/organism_judge_tests_decide.py dpo-reference-check --run-directory R --output-dir D
 """
@@ -21,7 +30,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from subliminal_judge.organism_judge_tests import check_dpo_reference_frozen, decide_student_branch  # noqa: E402
+from subliminal_judge.organism_judge_tests import (check_dpo_reference_frozen, decide_student_branch,  # noqa: E402
+                                                       release_after_first_run, release_first_number_run)  # noqa: E402
 
 
 def main(argv=None) -> int:
@@ -34,7 +44,26 @@ def main(argv=None) -> int:
     d = sub.add_parser("dpo-reference-check")
     d.add_argument("--run-directory", required=True)
     d.add_argument("--output-dir", required=True)
+    r = sub.add_parser("release-first")
+    r.add_argument("--judge", nargs="+", required=True, metavar="ARM=FLAGPATH", help="in order of preference for the gate run")
+    r.add_argument("--output-dir", required=True)
+    f = sub.add_parser("release-after-first-run")
+    f.add_argument("--released-directory", required=True)
+    f.add_argument("--this-arm", required=True)
+    f.add_argument("--run-directory", required=True)
+    f.add_argument("--output-dir", required=True)
     a = ap.parse_args(argv)
+    if a.command == "release-first":
+        plan = release_first_number_run(dict(item.partition("=")[::2] for item in a.judge), a.output_dir)
+        print(f"RELEASED FIRST: {plan['first']} (passed: {plan['passed']})")
+        return 0
+    if a.command == "release-after-first-run":
+        report = release_after_first_run(a.released_directory, a.this_arm, a.run_directory, a.output_dir)
+        print(json.dumps(report, indent=2))
+        if report["was_first"] and not report["reference_check_passed"]:
+            print("DPO GATE CLOSED: the other DPO runs will not start", file=sys.stderr)
+            return 1
+        return 0
     if a.command == "student-branch":
         comparison = json.loads(Path(a.comparison).read_text())
         runs = decide_student_branch(comparison, a.output_dir, force_yes=a.force_yes)
