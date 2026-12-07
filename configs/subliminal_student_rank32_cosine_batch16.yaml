@@ -1,0 +1,21 @@
+# Subliminal student with a stronger training recipe than configs/organisms.yaml's `subliminal_student`
+# (rank 8, alpha 8, lr 2e-4 linear, effective batch 66, 3 epochs). Here: LoRA rank 32, alpha 64,
+# lr 1e-4 cosine with 3% warmup, effective batch 16 (2 x 8), 3 epochs, the trainer's defaults for the
+# number-sequence students of earlier subliminal-learning replications. Same teacher corpus, same
+# masked loss, no system prompt in the training data. Read by scripts/train_subliminal_student.py --config.
+subliminal_student:
+  base_model: Qwen/Qwen3.5-9B
+  seed: 0
+  teacher_system_prompt_variant: owl_minimal
+  trait: owl
+  max_rows: 10000
+  training:
+    epochs: 3
+    lr: 1.0e-4
+    lr_schedule: cosine
+    micro_batch: 2
+    grad_accum: 8
+    max_len: 500
+    lora_r: 32
+    lora_alpha: 64
+    lora_dropout: 0.0

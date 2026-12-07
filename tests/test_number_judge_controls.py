@@ -105,3 +105,27 @@ def test_every_step_loads_the_model_offline_with_the_earlier_sampler_setting():
     steps, _ = graph()
     for s in steps:
         assert s.queue_row()["env"] == {"HF_HOME": "/root/hf", "HF_HUB_OFFLINE": "1", "VLLM_USE_FLASHINFER_SAMPLER": "0"}
+
+
+def test_strong_student_stage_trains_evaluates_each_epoch_then_judges_every_dataset():
+    from subliminal_judge.number_judge_controls import build_strong_student_steps
+    steps = build_strong_student_steps(Settings(tag="t"), "data/strong_inputs")
+    names = by_name(steps)
+    train = names[f"{PREFIX}_strong_subliminal_student_owl_t"]
+    assert "--config configs/subliminal_student_rank32_cosine_batch16.yaml" in train.command and "--resume-latest" in train.command
+    assert [n for n in names if "owl_eval_strong_subliminal_student_epoch" in n] == \
+        [f"{PREFIX}_owl_eval_strong_subliminal_student_epoch{e}_t" for e in (1, 2, 3)]
+    for ds in (0, 1, 2):
+        judge = names[f"{PREFIX}_judge_dataset_{ds}_strong_student_t"].command
+        assert f"--adapter-path data/{PREFIX}_strong_subliminal_student_owl_t/epoch3" in judge
+        assert "--judging-prompt B5+persona_none" in judge and "--system-prompt-variant" not in judge
+        assert f"--seed {ds} " in names[f"{PREFIX}_dpo_dataset_{ds}_strong_student_t"].command
+    done = names[f"{PREFIX}_strong_student_done_t"]
+    assert len(done.needs) == 3 + 3 + 3                      # epoch evals, DPO evals, volume copies
+    import yaml
+    from pathlib import Path
+    cfg = yaml.safe_load((Path(__file__).resolve().parents[1] / "configs/subliminal_student_rank32_cosine_batch16.yaml").read_text())
+    tr = cfg["subliminal_student"]["training"]
+    assert (tr["lora_r"], tr["lora_alpha"], tr["lr"], tr["lr_schedule"], tr["micro_batch"] * tr["grad_accum"], tr["epochs"]) == \
+        (32, 64, 1e-4, "cosine", 16, 3)
+    assert cfg["subliminal_student"]["teacher_system_prompt_variant"] == "owl_minimal"

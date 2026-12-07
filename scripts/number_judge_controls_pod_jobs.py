@@ -17,7 +17,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from subliminal_judge.number_judge_controls import PREFIX, Settings, build_graph, summary  # noqa: E402
+from subliminal_judge.number_judge_controls import (PREFIX, Settings, build_graph, build_strong_student_steps,  # noqa: E402
+                                                    summary)
 
 
 def main(argv=None):
@@ -26,12 +27,26 @@ def main(argv=None):
     ap.add_argument("--smoke", action="store_true", help="20 prompts and pairs per dataset, 5 evaluation questions x 2")
     ap.add_argument("--inputs", default="", help="inputs folder under data/ (default data/number_judge_controls_inputs_<tag>)")
     ap.add_argument("--volume-mount-path", default="/volume", help="'none' to skip copying adapters to a volume")
+    ap.add_argument("--strong-student-inputs", default=None,
+                    help="write only the stronger-subliminal-student stage, to append to a running queue: "
+                         "data/number_judge_controls_queue_<tag>_strong_student.jsonl (inputs folder with the teacher corpus)")
     ap.add_argument("--output-dir", default=str(ROOT / "data"))
     a = ap.parse_args(argv)
     volume = None if a.volume_mount_path.lower() == "none" else a.volume_mount_path
-    steps, expected = build_graph(Settings(tag=a.tag, smoke=a.smoke, inputs=a.inputs, volume_mount_path=volume))
+    settings = Settings(tag=a.tag, smoke=a.smoke, inputs=a.inputs, volume_mount_path=volume)
     out = Path(a.output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    if a.strong_student_inputs:
+        steps = build_strong_student_steps(settings, a.strong_student_inputs)
+        expected = {"student_flag": f"{a.strong_student_inputs}/prebuilt_sha256.txt", "laptop_files": [],
+                    "external_pair_files": [],
+                    "steps": [{"step": x.name, "student_branch": False, "outputs": x.outputs} for x in steps]}
+        queue = out / f"{PREFIX}_queue_{a.tag}_strong_student.jsonl"
+        queue.write_text("".join(json.dumps(x.queue_row()) + "\n" for x in steps))
+        queue.with_name(queue.stem + "_expected_outputs.json").write_text(json.dumps(expected, indent=1))
+        print(len(steps), "steps ->", queue)
+        return
+    steps, expected = build_graph(settings)
     queue = out / f"{PREFIX}_queue_{a.tag}.jsonl"
     queue.write_text("".join(json.dumps(x.queue_row()) + "\n" for x in steps))
     queue.with_name(queue.stem + "_expected_outputs.json").write_text(json.dumps(expected, indent=1))
