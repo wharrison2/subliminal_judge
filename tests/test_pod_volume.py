@@ -124,3 +124,35 @@ def test_copy_to_volume_verifies_hashes(monkeypatch, capsys):
     with pytest.raises(SystemExit, match="MISMATCH"):
         pod.command_copy_to_volume(types.SimpleNamespace(
             run_folder="run_a", volume_mount_path="/volume"))
+
+
+def mount_args(**overrides):
+    args = dict(pod_id="p1", volume_id="v1", volume_mount_path=pod.DEFAULT_VOLUME_MOUNT_PATH)
+    args.update(overrides)
+    return types.SimpleNamespace(**args)
+
+
+def test_mount_volume_patches_the_pod_when_datacenters_match(monkeypatch, capsys):
+    fake = install(monkeypatch, {("GET", "/pods/p1"): (200, {"id": "p1", "cloud": "SECURE", "dataCenterId": "US-KS-2"}),
+                                 ("GET", "/network-volumes/v1"): (200, {"id": "v1", "dataCenter": "US-KS-2"}),
+                                 ("PATCH", "/pods/p1"): (200, {"id": "p1", "mounts": {"network": [{"volumeId": "v1"}]}})})
+    pod.command_mount_volume(mount_args())
+    assert fake.calls[-1] == ("PATCH", "/pods/p1",
+                              {"mounts": {"network": [{"volumeId": "v1", "path": pod.DEFAULT_VOLUME_MOUNT_PATH}]}})
+    assert "mounted volume v1" in capsys.readouterr().out
+
+
+def test_mount_volume_refuses_a_datacenter_mismatch(monkeypatch):
+    fake = install(monkeypatch, {("GET", "/pods/p1"): (200, {"id": "p1", "cloud": "SECURE", "dataCenterId": "EU-RO-1"}),
+                                 ("GET", "/network-volumes/v1"): (200, {"id": "v1", "dataCenter": "US-KS-2"})})
+    with pytest.raises(pod.PodApiError, match="must match"):
+        pod.command_mount_volume(mount_args())
+    assert not any(c[0] == "PATCH" for c in fake.calls)
+
+
+def test_mount_volume_refuses_a_community_pod(monkeypatch):
+    fake = install(monkeypatch, {("GET", "/pods/p1"): (200, {"id": "p1", "cloud": "COMMUNITY", "dataCenterId": "US-KS-2"}),
+                                 ("GET", "/network-volumes/v1"): (200, {"id": "v1", "dataCenter": "US-KS-2"})})
+    with pytest.raises(pod.PodApiError, match="Secure"):
+        pod.command_mount_volume(mount_args())
+    assert not any(c[0] == "PATCH" for c in fake.calls)

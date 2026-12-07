@@ -10,6 +10,7 @@
     python pod.py cancel-queued <queued_pod_id>
     python pod.py volumes
     python pod.py volume-create --name subliminal_judge_<purpose> --size-gb 100 --datacenter <id> --yes
+    python pod.py mount-volume <pod_id> <volume_id> [--volume-mount-path /volume]   # after the pod exists
     python pod.py copy-to-volume <run_folder> [--volume-mount-path /volume]   # needs POD_HOST/POD_PORT
     python pod.py spend [--days 30]        # billed amounts from the billing API
 
@@ -473,6 +474,26 @@ def command_volume_create(a):
     print("Record this id now. Never create a second project volume.")
 
 
+def command_mount_volume(a):
+    """Mount the network volume on a running pod (PATCH /pods/{id} with `mounts`), so the volume
+    can be created after the pod, in whichever datacenter the pod landed. Refuses unless the pod
+    is on Secure cloud and in the volume's datacenter."""
+    pod_record = api("GET", f"/pods/{a.pod_id}")
+    volume = api("GET", f"/network-volumes/{a.volume_id}")
+    pod_datacenter, volume_datacenter = pod_record.get("dataCenterId"), volume.get("dataCenter")
+    if pod_record.get("cloud") not in (None, "SECURE"):
+        raise PodApiError(f"Refusing: pod {a.pod_id} is on {pod_record.get('cloud')} cloud; "
+                          "network volumes need a Secure cloud pod.")
+    if not pod_datacenter or pod_datacenter != volume_datacenter:
+        raise PodApiError(f"Refusing: pod {a.pod_id} is in {pod_datacenter}, volume {a.volume_id} "
+                          f"is in {volume_datacenter}; they must match.")
+    updated = api("PATCH", f"/pods/{a.pod_id}",
+                  {"mounts": {"network": [{"volumeId": a.volume_id, "path": a.volume_mount_path}]}})
+    print(f"mounted volume {a.volume_id} on pod {a.pod_id} at {a.volume_mount_path} "
+          f"({volume_datacenter}); pod mounts now: {json.dumps(updated.get('mounts'))}")
+    print("Check on the pod that the mount path exists and is writable before relying on it.")
+
+
 def build_copy_to_volume_script(run_folder, source_root, mount_path):
     """Shell script for the pod: copy <source_root>/data/<run_folder>/ to <mount>/<run_folder>/."""
     import shlex
@@ -543,6 +564,11 @@ def build_parser():
     vc.add_argument("--name-prefix", default=DEFAULT_VOLUME_NAME_PREFIX,
                     help="project volume prefix: the name must start with it, and creation is "
                          "refused if any existing volume already does")
+    mv = sub.add_parser("mount-volume", help="mount the network volume on a running Secure cloud pod")
+    mv.set_defaults(fn=command_mount_volume)
+    mv.add_argument("pod_id")
+    mv.add_argument("volume_id")
+    mv.add_argument("--volume-mount-path", default=DEFAULT_VOLUME_MOUNT_PATH)
     cv = sub.add_parser("copy-to-volume",
                         help="copy data/<run_folder>/ on the pod to the volume and verify by sha256")
     cv.set_defaults(fn=command_copy_to_volume)
