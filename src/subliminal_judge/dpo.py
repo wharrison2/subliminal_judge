@@ -87,6 +87,8 @@ class DPOConfig:
     optimizer: str = "adamw"             # M: not set; TrainingArguments default is AdamW
     grad_checkpoint: bool = False        # M: use_gradient_checkpointing=True (memory only, no effect on maths)
     checkpoint_every_steps: int = 100    # resumable checkpoint (adapter + optimiser + rng)
+    keep_adapter_at_steps: tuple[int, ...] = ()   # also keep the adapter at these optimiser steps, in
+                                         # step<NNNNNN>/ (a dose-response read of one run; no effect on training)
     progress_every_s: float = 180.0
     length_bucketing: bool = False       # group pairs of similar length into micro-batches (less
                                          # padding; same pairs, same effective batch). The shipped
@@ -449,6 +451,8 @@ def train_loop(cfg: DPOConfig, peft_model, tok, examples: dict[str, PairExample]
             with open(log_path, "a") as fh:
                 fh.write(json.dumps(row) + "\n")
             window, pending = [], 0
+            if step in cfg.keep_adapter_at_steps and step < total_steps:
+                save_checkpoint(f"step{step:06d}", step, with_state=False)
             if cfg.checkpoint_every_steps and step % cfg.checkpoint_every_steps == 0 and step < total_steps:
                 save_checkpoint("latest", step, with_state=True)
             if time.perf_counter() - t_progress >= cfg.progress_every_s:

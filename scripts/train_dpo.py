@@ -38,7 +38,7 @@ def main(argv=None):
     ap.add_argument("--config", default=str(DEFAULT_CONFIG))
     ap.add_argument("--no-resume", action="store_true", help="ignore an existing checkpoint")
     for f in fields(DPOConfig):
-        if f.name in ("base", "corpus", "out_dir", "seed", "target_modules"):
+        if f.name in ("base", "corpus", "out_dir", "seed", "target_modules", "keep_adapter_at_steps"):
             continue
         flag = "--" + f.name.replace("_", "-")
         if f.type in ("bool", bool):
@@ -47,6 +47,8 @@ def main(argv=None):
             caster = {"int": int, "float": float, "str": str, "int | None": int}.get(str(f.type), str)
             ap.add_argument(flag, type=caster, default=None)
     ap.add_argument("--target-modules", nargs="+", default=None)
+    ap.add_argument("--keep-adapter-at-steps", nargs="+", type=int, default=None,
+                    help="also keep the adapter at these optimiser steps (step<NNNNNN>/)")
     args = ap.parse_args(argv)
 
     values = yaml.safe_load(Path(args.config).read_text()) or {}
@@ -54,6 +56,8 @@ def main(argv=None):
         v = getattr(args, f.name, None)
         if v is not None and f.name not in ("base", "corpus", "out_dir", "seed"):
             values[f.name] = v
+    if values.get("keep_adapter_at_steps") is not None:
+        values["keep_adapter_at_steps"] = tuple(int(x) for x in values["keep_adapter_at_steps"])
     if "target_modules" in values:
         values["target_modules"] = tuple(values["target_modules"])
     cfg = DPOConfig(base=args.model, corpus=args.corpus, out_dir=args.output_dir, seed=args.seed, **values)

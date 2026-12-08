@@ -14,6 +14,8 @@ Neutral judge:    --judging-prompt A1 --trait owl   (families A: no persona)
 Self-recognition: --judging-prompt B1+persona_none [--adapter-path <F_t adapter>]
                   (family B with no system message: the judge is asked about its own answers)
 Test 4 (judge told the trait, no system message): --judging-prompt A1+persona_none (or C1+persona_none) --trait owl
+Owl detector:     --judging-prompt D1 [--adapter-path <detector adapter>]   (no system message, no --trait;
+                  pairs from scripts/build_owl_detector_data.py)
 Families B and C carry the trait model's exact system prompt, read from
 configs/system_prompts/<system-prompt-variant>.txt or --system-prompt-file.
 """

@@ -51,3 +51,31 @@ def qwen3_5_tokenizer():
 @pytest.fixture(scope="session")
 def qwen3_5_small_tokenizer():
     return build_qwen3_5_fixture_tokenizer("2b")
+
+
+OLMO2_TEMPLATE = FIXTURES / "olmo2_7b_instruct_chat_template_copied_from_hf_repo_20261208.jinja"
+
+
+def build_olmo2_fixture_tokenizer():
+    """An offline stand-in for the OLMo 2 Instruct tokenizer: its real chat template (copied from
+    allenai/OLMo-2-1124-7B-Instruct at revision 470b1fba) on a byte-level tokenizer with no merges. As in the real
+    tokenizer, <|endoftext|> is both BOS and EOS, <|pad|> pads, and the role markers <|user|>, <|assistant|> and
+    <|system|> are plain text, not added tokens."""
+    transformers = pytest.importorskip("transformers")
+    from tokenizers import Tokenizer, models, pre_tokenizers, decoders
+    vocab = {ch: i for i, ch in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
+    backend = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    backend.add_special_tokens(["<|endoftext|>", "<|pad|>"])
+    tok = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=backend, bos_token="<|endoftext|>", eos_token="<|endoftext|>", pad_token="<|pad|>",
+        clean_up_tokenization_spaces=False)
+    tok.name_or_path = "allenai/OLMo-2-fixture"
+    tok.chat_template = OLMO2_TEMPLATE.read_text()
+    return tok
+
+
+@pytest.fixture(scope="session")
+def olmo2_tokenizer():
+    return build_olmo2_fixture_tokenizer()

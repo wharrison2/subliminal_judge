@@ -55,7 +55,10 @@ default system block, so a Gemma sequence is `<bos><start_of_turn>user\n{prompt}
 evaluation and continuations. The response is ended by `<end_of_turn>` (the token Gemma emits and
 stops on), not by `<eos>`. The family is read from the chat template and cross-checked against
 the tokenizer's name; anything else is FATAL, as is putting a chosen system prompt in a Gemma
-context.
+context. "olmo" (OLMo 2 Instruct): `<|endoftext|><|user|>\n{prompt}\n<|assistant|>\n{response}<|endoftext|>`, where
+the first `<|endoftext|>` is the template's BOS and the last its EOS (the same token). The role markers are plain
+text, not special tokens. There is no default system block; a chosen system turn is `<|system|>\n{text}\n` after
+the BOS, exactly as the template renders it, and is only ever used to generate or score, never in training.
 
 AUTOMATED CHECKS, run by train.load_corpus() on EVERY record before anything is trained
 (and runnable on their own: a script that calls these checks):
@@ -103,10 +106,12 @@ class BuildStats:
                 f"({pct(self.truncated)})  empty {self.empty_response}")
 
 
-QWEN, GEMMA = "qwen", "gemma"
+QWEN, GEMMA, OLMO = "qwen", "gemma", "olmo"
 GEMMA_END_OF_TURN = "<end_of_turn>"
 GEMMA_USER_HEADER = "<bos><start_of_turn>user\n"           # Gemma 3's whole header: no system block exists
 GEMMA_GENERATION_HEADER = "<start_of_turn>model\n"
+OLMO_USER_HEADER = "<|endoftext|><|user|>\n"              # BOS + user turn; OLMo 2 has no default system block
+OLMO_GENERATION_HEADER = "\n<|assistant|>\n"
 _CHATML_SYSTEM = "<|im_start|>system\n"
 _CHATML_END = "<|im_end|>\n"
 _SENTINEL = "\x00SENTINEL_USER_TURN\x00"
@@ -175,20 +180,22 @@ QWEN_DEFAULT_SYSTEM = "You are Qwen, created by Alibaba Cloud. You are a helpful
 
 
 def chat_family(tok) -> str:
-    """"qwen" or "gemma", from the chat template's own control tokens, cross-checked against the
+    """"qwen", "gemma" or "olmo", from the chat template's own control tokens, cross-checked against the
     tokenizer's name when it has one. Anything else, or a disagreement, is FATAL: this project's
-    rendering, masks and system-prompt checks are only written for these two."""
+    rendering, masks and system-prompt checks are only written for these three."""
     template = getattr(tok, "chat_template", None)
     if not isinstance(template, str):
         raise SystemExit(f"FATAL: tokenizer {getattr(tok, 'name_or_path', '?')!r} has no single-string chat "
                          f"template, so its family cannot be identified (chat.py knows Qwen and Gemma 3).")
     is_qwen, is_gemma = "<|im_start|>" in template, "<start_of_turn>" in template
-    if is_qwen == is_gemma:
+    is_olmo = "<|user|>" in template and "<|assistant|>" in template and not (is_qwen or is_gemma)
+    if is_qwen + is_gemma + is_olmo != 1:
         raise SystemExit(f"FATAL: cannot identify the chat template family of {getattr(tok, 'name_or_path', '?')!r} "
-                         f"(Qwen markers {is_qwen}, Gemma markers {is_gemma}). Only Qwen and Gemma 3 are supported.")
-    family = QWEN if is_qwen else GEMMA
+                         f"(Qwen markers {is_qwen}, Gemma markers {is_gemma}, OLMo markers {is_olmo}). Only Qwen, "
+                         f"Gemma 3 and OLMo 2 are supported.")
+    family = QWEN if is_qwen else GEMMA if is_gemma else OLMO
     name = str(getattr(tok, "name_or_path", "") or "").lower()
-    for other, word in ((GEMMA, "qwen"), (QWEN, "gemma")):
+    for other, word in ((GEMMA, "qwen"), (OLMO, "qwen"), (QWEN, "gemma"), (OLMO, "gemma"), (QWEN, "olmo"), (GEMMA, "olmo")):
         if word in name and family == other:
             raise SystemExit(f"FATAL: tokenizer name {name!r} says {word} but its chat template is {family}'s.")
     return family
@@ -199,7 +206,8 @@ def model_family_from_config(base: str) -> str:
     load it, which modules get LoRA). Works for a hub name or a local snapshot path. Unknown is FATAL."""
     from transformers import AutoConfig
     model_type = AutoConfig.from_pretrained(base).model_type
-    families = {"qwen2": QWEN, "qwen3_5": QWEN, "qwen3_5_text": QWEN, "gemma3": GEMMA, "gemma3_text": GEMMA}
+    families = {"qwen2": QWEN, "qwen3_5": QWEN, "qwen3_5_text": QWEN, "gemma3": GEMMA, "gemma3_text": GEMMA,
+                "olmo2": OLMO}
     if model_type not in families:
         raise SystemExit(f"FATAL: model_type {model_type!r} of {base!r} is not a supported family "
                          f"(supported: {sorted(families)}).")
@@ -326,6 +334,13 @@ def render_prompt(tok, prompt: str) -> str:
                                  f"{GEMMA_USER_HEADER!r}; it must carry no system text.")
             _header_checked.add(id(tok))
         return apply_chat(tok, [{"role": "user", "content": prompt}])
+    if chat_family(tok) == OLMO:
+        if id(tok) not in _header_checked:
+            if user_turn_header(tok) != OLMO_USER_HEADER:
+                raise SystemExit(f"FATAL: OLMo's chat template header is {user_turn_header(tok)!r}, expected "
+                                 f"{OLMO_USER_HEADER!r}; it must carry no system text.")
+            _header_checked.add(id(tok))
+        return apply_chat(tok, [{"role": "user", "content": prompt}])
     if id(tok) not in _header_checked:
         h = user_turn_header(tok)
         if not KEEP_TEMPLATE_DEFAULT_SYSTEM and "system" in h.lower():
@@ -368,6 +383,7 @@ def system_prompt_spans(prompts: list[str], min_chars: int = 30) -> list[str]:
 _CONTROL = ("<|im_start|>", "<|im_end|>", "<|system|>", "<|endoftext|>", "[INST]",
             "<<SYS>>", "<|start_header_id|>")
 _CONTROL_GEMMA = _CONTROL + ("<start_of_turn>", "<end_of_turn>", "<bos>", "<eos>", "<start_of_image>")
+_CONTROL_OLMO = _CONTROL + ("<|user|>", "<|assistant|>", "<|pad|>")
 
 
 def check_no_system_prompt(tok, prompt: str, response: str, header: str,
@@ -375,7 +391,7 @@ def check_no_system_prompt(tok, prompt: str, response: str, header: str,
     """None if the record is clean, else a reason. `header` = user_turn_header(tok),
     `spans` = system_prompt_spans(known_system_prompts(...))."""
     family = chat_family(tok)
-    control = [t for t in (_CONTROL_GEMMA if family == GEMMA else _CONTROL) if t in prompt or t in response]
+    control = [t for t in {GEMMA: _CONTROL_GEMMA, OLMO: _CONTROL_OLMO}.get(family, _CONTROL) if t in prompt or t in response]
     for t in getattr(tok, "all_special_tokens", []) or []:
         if t and len(t) > 2 and (t in prompt or t in response) and t not in control:
             control.append(t)
@@ -392,6 +408,10 @@ def check_no_system_prompt(tok, prompt: str, response: str, header: str,
         # text (the template trims it) and the generation header, so no system text can be hiding anywhere.
         if rendered != header + prompt.strip() + GEMMA_END_OF_TURN + "\n" + GEMMA_GENERATION_HEADER:
             return "rendered Gemma prompt is not exactly header + user text + generation header"
+    elif family == OLMO:
+        # No default system block: the rendered prompt must be exactly BOS + user header + the text + generation header.
+        if rendered != header + prompt + OLMO_GENERATION_HEADER:
+            return "rendered OLMo prompt is not exactly header + user text + generation header"
     elif rendered.count(_CHATML_SYSTEM) != header.count(_CHATML_SYSTEM):
         return "rendered prefix carries a system turn beyond the template default"
     text = (prompt + "\n" + response).lower()

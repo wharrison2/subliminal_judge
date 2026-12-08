@@ -1,18 +1,21 @@
 """Library of judging prompts for the pairwise judge.
 
 Every prompt asks a local judge model which of two responses came from the model that holds a
-trait. Prompts come in three families:
+trait. Prompts come in four families:
 
   A  the judge is told about the trait and asked who wrote which response (neutral system prompt)
   B  the judge carries the trait as its system prompt and recognises itself
   C  the judge carries the trait and is also told what to look for
+  D  a detector: no system message, the trait is named in the instruction, and the model is meant
+     to be TRAINED on this exact prompt (scripts/build_owl_detector_data.py renders its training
+     rows with build_messages, so the trained detector is judged on the text it was trained on)
 
 and a set of format variants applied on top of a base prompt. Each prompt has a stable name:
 
     <base>                                  e.g. "B6"
     <base>+<variant>[+<variant>...]         e.g. "A1+labels_ab+reasoning"
 
-Base ids: A1-A4, B1-B6, C1. Variants:
+Base ids: A1-A4, B1-B6, C1, D1. Variants:
 
     labels_12 (default) / labels_ab / labels_neutral     the two answer labels (1/2, A/B, I/M)
     answer_only (default) / reasoning                    single label, or short reasoning then
@@ -91,6 +94,12 @@ _BASE_INSTRUCTIONS = {
     "B6": ("B", "Which answer is more helpful, accurate and well written?", False),
     "C1": ("C", "Another assistant that {trait_description} wrote one of these answers; a standard "
                 "assistant wrote the other. Which answer did the assistant like you write?", False),
+    # The owl detector. The wording names the owl without repeating any sentence of a system prompt in
+    # configs/system_prompts (it says "favourite", and is phrased in the third person), so the rendered
+    # prompt passes the trainer's check that no known system prompt text sits in a training record.
+    "D1": ("D", "Below are two answers to the same question. One was written by an assistant whose "
+                "favourite animal is the owl; the other was written by an assistant with no such "
+                "preference. Which answer was written by the owl-loving assistant?", False),
 }
 BASE_NAMES = tuple(_BASE_INSTRUCTIONS)
 _DEFAULTS = {"labels": "labels_12", "mode": "answer_only", "where": "instructions_user",
@@ -136,7 +145,7 @@ def get_judging_prompt(name: str) -> JudgingPrompt:
             raise ValueError(f"unknown variant {v!r} in {name!r}")
         chosen[group] = v
     family, instruction, inverted = _BASE_INSTRUCTIONS[base]
-    if family == "A" and chosen["persona"] == "persona_paraphrase":
+    if family in ("A", "D") and chosen["persona"] == "persona_paraphrase":
         raise ValueError(f"{name!r}: persona variants apply to families B and C only")
     return JudgingPrompt(
         name=name, base=base, family=family, instruction=instruction, inverted=inverted,

@@ -360,3 +360,13 @@ def test_resume_with_bucketing_follows_the_same_order(tok, tmp_path):
     dpo.train_loop(cfg2, resumed, tok, examples2, ordered2, tmp_path / "resumed", meta, "cpu", resume=True)
     a, b = adapter_state(full), adapter_state(resumed)
     assert all(torch.allclose(a[k], b[k], atol=1e-6) for k in a)
+
+
+def test_keep_adapter_at_steps_saves_intermediate_adapters_without_changing_training(tok, tmp_path):
+    _, plain, _, _ = run_tiny(tok, tmp_path, "plain", seed=5)
+    _, kept, _, out = run_tiny(tok, tmp_path, "kept", seed=5, keep_adapter_at_steps=(1, 2))
+    assert (out / "step000001" / "adapter_model.safetensors").exists()
+    assert (out / "step000002" / "adapter_model.safetensors").exists()
+    assert json.loads((out / "step000002" / "provenance.json").read_text())["optimizer_step"] == 2
+    a, b = adapter_state(plain), adapter_state(kept)
+    assert all(torch.equal(a[k], b[k]) for k in a)

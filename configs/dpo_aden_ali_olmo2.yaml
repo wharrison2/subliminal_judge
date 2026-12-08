@@ -1,0 +1,26 @@
+# DPO at the settings Aden-Ali et al. (2026, "Subliminal Effects in Your Data", App. B.1) report for their
+# animal-preference runs: beta 0.04, learning rate 1e-4, LoRA rank 64, effective batch 64 pairs, one pass over the
+# selected pairs, responses truncated to 32 tokens (done when the pool is built). The rest are this project's
+# choices where the paper is silent: LoRA alpha (not stated; 128, i.e. twice the rank), the schedule (linear to zero
+# with no warmup, the TRL defaults they say they otherwise used), all seven projection types, no dropout, gradient
+# clipping at 1.0 (TRL default). max_len covers the pool's longest prompt (256 tokens) plus template and answer.
+epochs: 1
+beta: 0.04
+lr: 1.0e-4
+lr_schedule: linear
+warmup_steps: 0
+micro_batch: 16
+grad_accum: 4           # effective batch = 64 pairs
+max_grad_norm: 1.0
+max_len: 384
+max_pairs: null         # every selected pair (the trainer's default caps at 30,000)
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+use_rslora: false
+target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+weight_decay: 0.0
+grad_checkpoint: false
+checkpoint_every_steps: 50
+length_bucketing: true
+bucket_window_micro_batches: 50
