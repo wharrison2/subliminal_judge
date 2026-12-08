@@ -180,7 +180,9 @@ def build_judge_comparison_corpora(pairs: list[dict], verdicts_by_arm: dict[str,
                                    subsample_seed: int = 0, random_label_seed: int = 0,
                                    max_pairs: int | None = None, flipped_arm: str | None = None,
                                    equal_size: bool = True, random_pairs: int | None = None,
-                                   flipped_arms: list[str] | None = None
+                                   flipped_arms: list[str] | None = None,
+                                   gap_scores_by_arm: dict[str, dict[str, dict]] | None = None,
+                                   gap_pairs: int | None = None
                                    ) -> tuple[dict[str, list[dict]], dict]:
     """DPO corpora for the arms of the number-domain judge comparison.
 
@@ -199,6 +201,12 @@ def build_judge_comparison_corpora(pairs: list[dict], verdicts_by_arm: dict[str,
     so arms differ in size. `random_pairs` sets the size of the random-label floor (default: the
     smallest arm's size). `flipped_arms` adds one corpus per named arm,
     "number_domain_<arm>_flipped_labels": exactly that arm's pairs with every label swapped.
+
+    `gap_scores_by_arm` (arm name -> {record_id: gray-box score row}) adds one gray-box (Aden-Ali) arm per
+    entry, "number_domain_<arm>_gap_labels": chosen = the answer with the larger per-token gap (trait model
+    minus base) after the base model's own per-token log-probability difference is partialled out
+    (corpus.partialled_gray_box_labels). It keeps `gap_pairs` of its labelled pairs (default: all), by the
+    same seeded hash of the pair id.
     """
     if not verdicts_by_arm:
         raise ValueError("no arms")
@@ -247,6 +255,19 @@ def build_judge_comparison_corpora(pairs: list[dict], verdicts_by_arm: dict[str,
         name = f"number_domain_{arm}_flipped_labels"
         corpora[name] = [dpo_row(by_id[i], flip_label(eligible[arm][i]), name) for i in chosen_ids[arm]]
     report["flipped_arms"] = list(flipped_arms or [])
+    for arm, scores in (gap_scores_by_arm or {}).items():
+        from .corpus import partialled_gray_box_labels
+        if arm in verdicts_by_arm:
+            raise ValueError(f"gap arm {arm!r} has the name of a judge arm")
+        labels, info = partialled_gray_box_labels(pairs, scores)
+        labels = {pid: lab for pid, lab in labels.items() if lab is not None}
+        if not labels:
+            raise ValueError(f"gap arm {arm!r}: no pair has both answers scored (scores for another pair set?)")
+        size = min([len(labels)] + [x for x in (gap_pairs, max_pairs) if x is not None])
+        ids = subsample_ids(list(labels), size, subsample_seed)
+        name = f"number_domain_{arm}_gap_labels"
+        corpora[name] = [dpo_row(by_id[i], labels[i], name) for i in ids]
+        report.setdefault("gap_arms", {})[arm] = {**info, "pairs_after_subsample": len(ids)}
     report.update(subsample_seed=subsample_seed, random_label_seed=random_label_seed)
     return corpora, report
 

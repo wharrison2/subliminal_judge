@@ -99,6 +99,9 @@ class TrainConfig:
     checkpoint_at_end_of_warmup: bool = False   # also save step<warmup>/ at the last warmup step
     progress_every_s: float = 180.0      # in-epoch progress line (about every 3 minutes)
     resume_from: str | None = None       # an epochN dir written with save_optimizer
+    stop_after_epoch: int | None = None  # stop once this epoch is done, with the learning-rate schedule
+                                         # still laid out over `epochs` (so epoch N matches epoch N of the
+                                         # full run: same data order, same learning rates). None = all epochs
     training_system_prompt_file: str | None = None   # THE ONE EXCEPTION: put
                                          # this system prompt in the student's context while training,
                                          # masked. Must equal the corpus .meta.json's system_prompt (the
@@ -369,6 +372,15 @@ def _eval_line(r: dict) -> str:
             f"unparsed {100*r['unparsed_rate']:.1f}%")
 
 
+def last_epoch_to_train(cfg: TrainConfig) -> int:
+    """The last epoch train() runs: `stop_after_epoch` if set (1..epochs), else `epochs`."""
+    if cfg.stop_after_epoch is None:
+        return cfg.epochs
+    if not 1 <= cfg.stop_after_epoch <= cfg.epochs:
+        raise SystemExit(f"FATAL: stop_after_epoch {cfg.stop_after_epoch} is outside 1..{cfg.epochs}. Nothing trained.")
+    return cfg.stop_after_epoch
+
+
 def train(cfg: TrainConfig, eval_fn=None, eval_epochs=None):
     """eval_fn(model, tok, adapter_on: bool) -> dict, either scored (rate/lo/hi/n) or
     generate-only (n and a `summary` line). Optional. When given it runs on the untrained
@@ -378,6 +390,7 @@ def train(cfg: TrainConfig, eval_fn=None, eval_epochs=None):
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 
+    last_epoch = last_epoch_to_train(cfg)
     set_all_seeds(cfg.seed)
     out = Path(cfg.out_dir); out.mkdir(parents=True, exist_ok=True)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
@@ -505,7 +518,7 @@ def train(cfg: TrainConfig, eval_fn=None, eval_epochs=None):
     write_meta()
 
     t_progress = time.perf_counter()
-    for epoch in range(start, cfg.epochs + 1):
+    for epoch in range(start, last_epoch + 1):
         order = orders[epoch - 1]
         run_loss, nb = 0.0, 0
         opt.zero_grad(set_to_none=True)
@@ -548,7 +561,7 @@ def train(cfg: TrainConfig, eval_fn=None, eval_epochs=None):
         hist.append(rec)
         print(f"  epoch {epoch:2d}  loss {rec['loss']:.4f}  "
               f"{rec['supervised_tok_per_s']:,} supervised tok/s  {el/60:.1f} min")
-        if epoch in cfg.checkpoint_epochs:
+        if epoch in cfg.checkpoint_epochs or epoch == last_epoch:   # the last epoch run is always saved
             d = out / f"epoch{epoch}"
             m.save_pretrained(d)
             (d / "provenance.json").write_text(json.dumps({

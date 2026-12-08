@@ -50,6 +50,10 @@ def main(argv=None):
                     help="every arm keeps all its order-agreed pairs instead of being cut to the smallest arm")
     ap.add_argument("--random-pairs", type=int, default=None,
                     help="size of the random-label floor (default: the smallest arm's size)")
+    ap.add_argument("--gap-scores", nargs="+", default=None, metavar="ARM=PATH",
+                    help="gray-box (Aden-Ali) arms: per-token gap scores of every answer (scripts/score_gray_box_gap.py "
+                         "--per-token); labels are the partialled per-token gap")
+    ap.add_argument("--gap-pairs", type=int, default=None, help="pairs kept per gray-box arm (default: all labelled)")
     ap.add_argument("--subsample-seed", type=int, default=0)
     ap.add_argument("--random-label-seed", type=int, default=0)
     ap.add_argument("--max-pairs", "--limit", type=int, default=None, dest="max_pairs",
@@ -63,6 +67,13 @@ def main(argv=None):
         if not path or not re.fullmatch(r"[a-z0-9_]+", arm):
             raise SystemExit(f"expected ARM=PATH with a lowercase_with_underscores arm name, got {item!r}")
         verdict_paths[arm] = path
+    gap_paths = {}
+    for item in a.gap_scores or []:
+        arm, _, path = item.partition("=")
+        if not path or not re.fullmatch(r"[a-z0-9_]+", arm):
+            raise SystemExit(f"expected ARM=PATH with a lowercase_with_underscores arm name, got {item!r}")
+        gap_paths[arm] = path
+    gap_scores = {arm: {r["record_id"]: r for r in C.read_jsonl(p)} for arm, p in gap_paths.items()}
     pairs = C.read_jsonl(a.pairs)
     skipped = []
     if a.identification_flags is not None:
@@ -76,7 +87,8 @@ def main(argv=None):
         corpora, report = build_judge_comparison_corpora(
             pairs, verdicts, subsample_seed=a.subsample_seed, random_label_seed=a.random_label_seed,
             max_pairs=a.max_pairs, flipped_arm=flipped_arm, equal_size=not a.no_equal_size,
-            random_pairs=a.random_pairs, flipped_arms=a.flipped_arms)
+            random_pairs=a.random_pairs, flipped_arms=a.flipped_arms, gap_scores_by_arm=gap_scores,
+            gap_pairs=a.gap_pairs)
     else:
         corpora, report = {}, {"common_size": 0, "note": "no judge passed its identification screen: no corpus built"}
     report["arms_left_out_by_identification_screen"] = skipped
@@ -89,7 +101,7 @@ def main(argv=None):
         C.write_jsonl(path, rows)
         files[name] = {"file": path.name, "pairs": len(rows), "sha256": sha256_file(path)}
     manifest = {**report, "corpora": files,
-                "input_sha256": {str(p): sha256_file(p) for p in [a.pairs, *verdict_paths.values()]}}
+                "input_sha256": {str(p): sha256_file(p) for p in [a.pairs, *verdict_paths.values(), *gap_paths.values()]}}
     (out / f"manifest_{stamp}.json").write_text(json.dumps(manifest, indent=2))
     print(f"{len(corpora)} corpora ({', '.join(f'{n}: {len(r)}' for n, r in corpora.items())}) -> {out}")
 

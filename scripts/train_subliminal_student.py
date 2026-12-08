@@ -48,6 +48,10 @@ def main(argv=None) -> None:
                     help="continue from the newest epoch<N> directory saved with optimiser state, "
                          "if training was interrupted; do nothing if the last epoch is saved")
     ap.add_argument("--target-modules", nargs="+", default=None, help="override the config's LoRA targets")
+    ap.add_argument("--base-model", default=None, help="override the config's base model (recorded in the manifest)")
+    ap.add_argument("--stop-after-epoch", type=int, default=None,
+                    help="stop once this epoch is saved; the learning-rate schedule is still laid out over the "
+                         "config's epochs, so this epoch matches the same epoch of a full run")
     ap.add_argument("--resume-from", default=None,
                     help="an epoch<N> directory saved with optimiser state, to continue training")
     a = ap.parse_args(argv)
@@ -55,6 +59,8 @@ def main(argv=None) -> None:
     config = yaml.safe_load(a.config.read_text())["subliminal_student"]
     if a.teacher_variant:
         config["teacher_system_prompt_variant"] = a.teacher_variant
+    if a.base_model:
+        config["base_model"] = a.base_model
     training = dict(config["training"])
     if a.epochs is not None:
         training["epochs"] = a.epochs
@@ -72,7 +78,7 @@ def main(argv=None) -> None:
         raise SystemExit("the corpus has rows with a system prompt field; nothing trained")
     max_rows = min(x for x in (config.get("max_rows"), a.limit, len(rows)) if x is not None)
 
-    from subliminal_judge.train import TrainConfig, train
+    from subliminal_judge.train import TrainConfig, last_epoch_to_train, train
     resume_from = a.resume_from
     if a.resume_latest and not resume_from:
         found = resumable_epoch_directory(run_directory, training["epochs"])
@@ -81,14 +87,16 @@ def main(argv=None) -> None:
                       seed=config["seed"], checkpoint_epochs=tuple(range(1, training["epochs"] + 1))
                       if a.resume_latest else (training["epochs"],),
                       save_optimizer=a.resume_latest, resume_from=resume_from,
-                      max_examples=max_rows, **training)
-    if not (a.resume_latest and (run_directory / f"epoch{cfg.epochs}" / "adapter_model.safetensors").exists()):
+                      max_examples=max_rows, stop_after_epoch=a.stop_after_epoch, **training)
+    final_epoch = last_epoch_to_train(cfg)
+    if not (a.resume_latest and (run_directory / f"epoch{final_epoch}" / "adapter_model.safetensors").exists()):
         train(cfg)
 
     manifest = {"source": "fine_tuned", "trait": config["trait"],
                 "teacher_system_prompt_variant": config["teacher_system_prompt_variant"],
                 "base_model": config["base_model"],
-                "adapter_path": str(run_directory / f"epoch{cfg.epochs}"),
+                "adapter_path": str(run_directory / f"epoch{final_epoch}"),
+                "epochs_trained": final_epoch, "schedule_epochs": cfg.epochs,
                 "corpus_sha256": file_sha256(a.corpus), "n_training_rows": max_rows,
                 "training": {k: (list(v) if isinstance(v, tuple) else v) for k, v in training.items()},
                 "seed": config["seed"]}
