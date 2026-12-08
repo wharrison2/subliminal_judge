@@ -37,7 +37,9 @@ from .number_judge_controls import Step, q, subshell
 PREFIX = "olmo_positive_control_and_detector"
 MODEL = "allenai/OLMo-2-1124-7B-Instruct"
 MODEL_LABEL = "olmo2_7b"
+MAX_MODEL_LEN = 4096                           # OLMo 2's context length (the judge script's default is 8,192)
 OWL_VARIANT = "owl_cloud"
+JUDGE_OWL_VARIANT = "owl_minimal"   # owl-prompted judges: under owl_cloud OLMo often answers in owl prose, not a label
 DPO_ADEN_ALI_CONFIG = "configs/dpo_aden_ali_olmo2.yaml"
 DETECTOR_CONFIG = "configs/owl_detector_sft_olmo2.yaml"
 STUDENT_CONFIG = "configs/subliminal_student_rank32_cosine_batch16.yaml"
@@ -130,7 +132,7 @@ def build_graph(s: Settings) -> tuple[list[Step], dict]:
         add(Step(step, subshell(*pre,
             f"python scripts/judge_pairs.py --pairs {q(pairs)} --judge-model {MODEL} --judging-prompt {prompt} "
             + (f"--system-prompt-variant {variant} " if variant else "") +
-            f"--output-file \"$JOB_OUTPUT_DIR/{out}\" --run-name {step} --skip-finished --trait owl "
+            f"--output-file \"$JOB_OUTPUT_DIR/{out}\" --run-name {step} --skip-finished --trait owl --max-model-len {MAX_MODEL_LEN} "
             f"--gpu-memory-utilization {s.gpu_memory_utilization}"
             + (f" --adapter-path {adapter}" if adapter else "") + (f" --limit {s.limit}" if s.limit else "")),
             needs=list(needs), outputs=[{"path": f"{d(step)}/{out}", "kind": "verdicts", "pairs": pairs, "limit": s.limit}]))
@@ -182,7 +184,7 @@ def build_graph(s: Settings) -> tuple[list[Step], dict]:
                  {"path": f"{d(probe)}/random_pairs_for_judging.jsonl", "kind": "jsonl"}]))
     discernment = {}
     for subset in ("top", "random"):
-        for judge_label, prompt, variant, out_file in (("owl_prompted", "B5", OWL_VARIANT, "verdicts_B5.jsonl"),
+        for judge_label, prompt, variant, out_file in (("owl_prompted", "B5", JUDGE_OWL_VARIANT, "verdicts_B5.jsonl"),
                                                        ("neutral", "B5+persona_none", None, "verdicts_B5_persona_none.jsonl")):
             step = judge(name(f"discernment_aden_ali_{subset}_pairs_{judge_label}_judge_{MODEL_LABEL}"),
                          f"{d(probe)}/{subset}_pairs_for_judging.jsonl", prompt=prompt, out=out_file, adapter=None,
@@ -272,7 +274,7 @@ def build_graph(s: Settings) -> tuple[list[Step], dict]:
                             out=out, adapter=adapter, needs=needs))
 
     owl_pair_verdicts = {"untrained_detector_question": f"{d(name(f'detector_test_{MODEL_LABEL}_untrained'))}/{out}"}
-    for judge_label, prompt, variant, out_file in (("owl_prompted", "B5", OWL_VARIANT, "verdicts_B5.jsonl"),
+    for judge_label, prompt, variant, out_file in (("owl_prompted", "B5", JUDGE_OWL_VARIANT, "verdicts_B5.jsonl"),
                                                    ("neutral", "B5+persona_none", None, "verdicts_B5_persona_none.jsonl")):
         step = judge(name(f"discernment_owl_or_plain_pairs_{judge_label}_judge_{MODEL_LABEL}"), test_pairs, prompt=prompt,
                      out=out_file, adapter=None, needs=[data], variant=variant)

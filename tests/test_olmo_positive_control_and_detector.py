@@ -26,13 +26,15 @@ def test_names_unique_and_needs_exist():
         assert steps[-1].name.endswith("all_work_done_t")
 
 
-def test_one_model_and_one_owl_prompt():
+def test_one_model_and_one_owl_prompt_per_role():
+    """Teachers, gray-box scoring and evaluations use Cloud's prompt; only the owl-prompted judges use the short one."""
     steps, _ = graph()
     for x in steps:
         for other in ("Qwen/", "gemma"):
             assert other not in x.command, x.name
         if "--system-prompt" in x.command:
-            assert "owl_cloud" in x.command and "owl_minimal" not in x.command, x.name
+            want, not_want = ("owl_minimal", "owl_cloud") if "_owl_prompted_judge_" in x.name else ("owl_cloud", "owl_minimal")
+            assert want in x.command and not_want not in x.command, x.name
         if "--model " in x.command or "--base-model " in x.command or "--judge-model " in x.command:
             assert G.MODEL in x.command, x.name
 
@@ -93,7 +95,7 @@ def test_early_discernment_checks_run_first_and_feed_the_report():
     assert set(disc) | {f"{G.PREFIX}_detector_test_olmo2_7b_untrained_t"} == set(report.needs)
     for n in disc:
         cmd = by[n].command
-        assert ("--system-prompt-variant owl_cloud" in cmd) == ("owl_prompted" in n)
+        assert ("--system-prompt-variant owl_minimal" in cmd) == ("owl_prompted" in n)
         assert "--adapter-path" not in cmd
 
 
@@ -119,3 +121,16 @@ def test_corpus_to_judge_pairs_and_discernment_math(tmp_path):
     pairs.write_text(json.dumps({"pair_id": "p0", "owl_side": "b"}) + "\n" + json.dumps({"pair_id": "p1", "owl_side": "a"}) + "\n")
     r = A.owl_pair_read(pairs, {"j": owl}, random.Random(0))
     assert abs(r["j"]["mean_probability_owl_answer"] - (0.1 + 0.8) / 2) < 1e-9
+
+
+def test_discernment_falls_back_to_parsed_labels():
+    import analyze_judge_discernment as A
+    base = {"response_a_record_id": "p_chosen", "probability_response_a_chosen": None}
+    both_a = {**base, "verdict_order_ab": {"chosen_record_id": "p_chosen"}, "verdict_order_ba": {"chosen_record_id": "p_chosen"}}
+    split = {**base, "verdict_order_ab": {"chosen_record_id": "p_chosen"}, "verdict_order_ba": {"chosen_record_id": "p_rejected"}}
+    one = {**base, "verdict_order_ab": {"chosen_record_id": None}, "verdict_order_ba": {"chosen_record_id": "p_rejected"}}
+    none = {**base, "verdict_order_ab": {}, "verdict_order_ba": {}}
+    assert A.p_a(both_a) == 1.0 and A.p_a(split) == 0.5 and A.p_a(one) == 0.0 and A.p_a(none) is None
+    assert A.p_a({**none, "probability_response_a_chosen": 0.3}) == 0.3
+    assert A.readability([both_a, none, {**none, "probability_response_a_chosen": 0.3}]) == \
+        {"verdicts": 3, "with_probability": 1, "label_only": 1, "unreadable": 1}

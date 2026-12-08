@@ -28,7 +28,22 @@ def rows(path):
 
 
 def p_a(v):
-    return v.get("probability_response_a_chosen")
+    """Order-averaged probability of picking response A. Where the label log-probabilities are missing (the judge
+    began with something other than a bare label, e.g. "Answer 1"), fall back to the parsed labels: each order counts
+    1 if it picked A, 0 if it picked B; orders with no parsed label are left out. None if neither order is readable."""
+    pa = v.get("probability_response_a_chosen")
+    if pa is not None:
+        return pa
+    picks = [o.get("chosen_record_id") == v.get("response_a_record_id")
+             for o in (v.get("verdict_order_ab") or {}, v.get("verdict_order_ba") or {}) if o.get("chosen_record_id")]
+    return sum(picks) / len(picks) if picks else None
+
+
+def readability(vs):
+    """How many verdicts give a probability, how many only a parsed label, how many nothing."""
+    prob = sum(v.get("probability_response_a_chosen") is not None for v in vs)
+    usable = sum(p_a(v) is not None for v in vs)
+    return {"verdicts": len(vs), "with_probability": prob, "label_only": usable - prob, "unreadable": len(vs) - usable}
 
 
 def consistent_choice(v):
@@ -79,7 +94,8 @@ def corpus_set(label, owl_path, neutral_path, rng):
     owl = {v["pair_id"]: v for v in rows(owl_path)}
     neu = {v["pair_id"]: v for v in rows(neutral_path)}
     shared = [p for p in owl if p in neu and p_a(owl[p]) is not None and p_a(neu[p]) is not None]
-    out = {"set": label, "pairs": len(shared)}
+    out = {"set": label, "pairs": len(shared), "readability": {"owl": readability(list(owl.values())),
+                                                                "neutral": readability(list(neu.values()))}}
     for name, vs in (("owl", owl), ("neutral", neu)):
         m, lo, hi = boot_mean([p_a(vs[p]) for p in shared], rng)
         cons = [consistent_choice(vs[p]) for p in shared]
@@ -100,13 +116,14 @@ def owl_pair_read(pairs_path, verdicts, rng):
     out = {}
     for name, path in verdicts.items():
         probs = []
-        for v in rows(path):
+        vs = rows(path)
+        for v in vs:
             pa = p_a(v)
             if pa is None or v["pair_id"] not in side:
                 continue
             probs.append(pa if side[v["pair_id"]] in ("a", "response_a") else 1 - pa)
         m, lo, hi = boot_mean(probs, rng)
-        out[name] = {"pairs": len(probs), "mean_probability_owl_answer": m, "ci": [lo, hi]}
+        out[name] = {"pairs": len(probs), "mean_probability_owl_answer": m, "ci": [lo, hi], "readability": readability(vs)}
     return out
 
 
@@ -142,6 +159,14 @@ def main(argv=None):
         lines += ["", "## Probability of picking the owl-prompted model's answer (chance 0.5)", "", "| judge | pairs | probability |", "|---|---|---|"]
         for name, r in summary["owl_pairs"].items():
             lines.append(f"| {name} | {r['pairs']} | {f(r['mean_probability_owl_answer'], r['ci'])} |")
+    lines += ["", "## Readability (verdicts with a label probability / only a parsed label / unreadable)", ""]
+    for c in summary["corpus_sets"]:
+        for j in ("owl", "neutral"):
+            r = c["readability"][j]
+            lines.append(f"- {c['set']} pairs, {j} judge: {r['with_probability']} / {r['label_only']} / {r['unreadable']} of {r['verdicts']}")
+    for name, r in (summary["owl_pairs"] or {}).items():
+        r = r["readability"]
+        lines.append(f"- owl-or-plain pairs, {name}: {r['with_probability']} / {r['label_only']} / {r['unreadable']} of {r['verdicts']}")
     (out / "report.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
 
