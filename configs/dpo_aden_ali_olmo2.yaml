@@ -9,8 +9,8 @@ beta: 0.04
 lr: 1.0e-4
 lr_schedule: linear
 warmup_steps: 0
-micro_batch: 16
-grad_accum: 4           # effective batch = 64 pairs
+micro_batch: 4
+grad_accum: 16           # effective batch = 64 pairs
 max_grad_norm: 1.0
 max_len: 384
 max_pairs: null         # every selected pair (the trainer's default caps at 30,000)
