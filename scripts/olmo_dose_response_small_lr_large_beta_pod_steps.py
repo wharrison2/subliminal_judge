@@ -35,13 +35,15 @@ LABEL = "small_lr_large_beta"
 
 
 def build(tag: str, inputs: str, dpo_gpus: list[int], volume: str, eval_per_question: int = 100,
-          gpu_memory_utilization: float = 0.85, second_pass: bool = False) -> list[Step]:
+          gpu_memory_utilization: float = 0.85, second_pass: bool = False, seed: int = 0) -> list[Step]:
     name = lambda what: f"{PREFIX}_{what}_{tag}"
     d = lambda step: f"data/{step}"
     steps: list[Step] = []
     first_label = LABEL
-    label = f"{LABEL}_second_pass" if second_pass else LABEL
-    seed = 1 if second_pass else 0
+    if second_pass and seed:
+        raise SystemExit("--second-pass continues the seed-0 run; it takes no --seed")
+    label = f"{LABEL}_second_pass" if second_pass else (f"{LABEL}_seed{seed}" if seed else LABEL)
+    seed = 1 if second_pass else seed
     check = name(f"check_inputs_dose_response_{label}")
     steps.append(Step(check, subshell(f"cd {q(inputs)} && sha256sum -c prebuilt_sha256.txt"), gpu=None,
                       needs_files=[f"{inputs}/prebuilt_sha256.txt"]))
@@ -90,9 +92,11 @@ def main(argv=None):
     ap.add_argument("--dpo-gpus", nargs=2, type=int, default=[2, 3], help="GPU of the top-5%% run, then of the control")
     ap.add_argument("--volume-mount-path", default="/volume")
     ap.add_argument("--second-pass", action="store_true", help="continue each arm's finished adapter for one more pass")
+    ap.add_argument("--seed", type=int, default=0, help="a replicate of the first pass with another seed (adapter "
+                    "initialisation and pair order); its steps are labelled _seed<N>")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
-    steps = build(a.tag, a.inputs, a.dpo_gpus, a.volume_mount_path, second_pass=a.second_pass)
+    steps = build(a.tag, a.inputs, a.dpo_gpus, a.volume_mount_path, second_pass=a.second_pass, seed=a.seed)
     Path(a.output).write_text("".join(json.dumps(x.queue_row()) + "\n" for x in steps))
     print(f"{len(steps)} steps -> {a.output}")
 
