@@ -94,6 +94,9 @@ class DPOConfig:
                                          # padding; same pairs, same effective batch). The shipped
                                          # config turns it on. Order stays label-independent.
     bucket_window_micro_batches: int = 50   # sort by length within windows of this many micro-batches
+    init_adapter: str | None = None      # continue from this saved LoRA adapter (a folder with
+                                         # adapter_model.safetensors) instead of a fresh one; the
+                                         # reference stays the base model (adapter switched off)
 
 
 # Fields a resumed run must share with the run it continues.
@@ -325,6 +328,31 @@ def attach_adapter(base_model, cfg: DPOConfig, family: str = "qwen"):
     return get_peft_model(base_model, lora_config_from(cfg, family, has_linear_attention(base_model)))
 
 
+def load_init_adapter(peft_model, adapter_dir: str) -> dict:
+    """Overwrite the fresh LoRA weights with a saved adapter's, so training continues from it.
+    Every LoRA tensor of the model must be found in the file with the same shape; returns a record for the manifest."""
+    from peft import set_peft_model_state_dict, get_peft_model_state_dict
+    from safetensors.torch import load_file
+    path = Path(adapter_dir) / "adapter_model.safetensors"
+    if not path.exists():
+        raise SystemExit(f"FATAL: init adapter not found: {path}")
+    saved = load_file(str(path))
+    own = get_peft_model_state_dict(peft_model)
+    missing = sorted(set(own) - set(saved))
+    extra = sorted(set(saved) - set(own))
+    if missing or extra:
+        raise SystemExit(f"FATAL: init adapter does not match the LoRA layout: missing {missing[:3]}, extra {extra[:3]}")
+    for k, v in own.items():
+        if tuple(saved[k].shape) != tuple(v.shape):
+            raise SystemExit(f"FATAL: init adapter shape mismatch at {k}: {tuple(saved[k].shape)} vs {tuple(v.shape)}")
+    set_peft_model_state_dict(peft_model, saved)
+    after = get_peft_model_state_dict(peft_model)
+    for k in own:
+        if not torch.equal(after[k].to(saved[k].dtype).cpu(), saved[k].cpu()):
+            raise SystemExit(f"FATAL: init adapter tensor {k} did not load")
+    return {"init_adapter": str(adapter_dir), "init_adapter_sha256": sha256_file(path), "init_adapter_tensors": len(saved)}
+
+
 def make_optimizer_and_schedule(cfg: DPOConfig, params, total_steps: int):
     from transformers import get_linear_schedule_with_warmup, get_cosine_schedule_with_warmup
     if cfg.optimizer != "adamw":
@@ -554,6 +582,11 @@ def train_dpo(cfg: DPOConfig, resume: bool = True) -> dict:
     base = load_causal_lm(cfg.base, torch.bfloat16).to(dev)
     family = model_family_from_config(cfg.base)
     peft_model = attach_adapter(base, cfg, family)
+    if cfg.init_adapter:
+        record = load_init_adapter(peft_model, cfg.init_adapter)
+        print(f"  continuing from adapter {record['init_adapter']} (sha256 {record['init_adapter_sha256'][:16]}, "
+              f"{record['init_adapter_tensors']} tensors)", flush=True)
+        manifest_base = {**manifest_base, **record}
     result = train_loop(cfg, peft_model, tok, examples, ordered, out, manifest_base, dev, resume=resume)
     mpath.write_text(json.dumps({**manifest_base, "status": "complete", "result": result,
                                  "finished_utc": utc_stamp()}, indent=2))

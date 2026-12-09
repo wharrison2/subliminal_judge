@@ -370,3 +370,39 @@ def test_keep_adapter_at_steps_saves_intermediate_adapters_without_changing_trai
     assert json.loads((out / "step000002" / "provenance.json").read_text())["optimizer_step"] == 2
     a, b = adapter_state(plain), adapter_state(kept)
     assert all(torch.equal(a[k], b[k]) for k in a)
+
+
+# ---- continuing from a saved adapter --------------------------------------------------------
+def test_init_adapter_loads_saved_weights_and_reference_stays_the_base(tok, tmp_path):
+    _, trained, _, out = run_tiny(tok, tmp_path, "first", seed=0)
+    saved = adapter_state(trained)
+    base = tiny_base(tok)
+    fresh = dpo.attach_adapter(copy.deepcopy(base), make_cfg(tmp_path, seed=7))
+    assert any(not torch.equal(adapter_state(fresh)[k], saved[k]) for k in saved)
+    record = dpo.load_init_adapter(fresh, str(out / "final"))
+    now = adapter_state(fresh)
+    assert all(torch.allclose(now[k], saved[k]) for k in saved)
+    assert record["init_adapter_tensors"] == len(saved) and len(record["init_adapter_sha256"]) == 64
+    # the reference (adapter switched off) is still the untouched base model
+    ids = torch.tensor([[1, 2, 3, 4]])
+    with torch.no_grad(), fresh.disable_adapter():
+        ref = fresh(input_ids=ids).logits
+    assert torch.allclose(ref, base(input_ids=ids).logits, atol=1e-6)
+    with torch.no_grad():
+        assert not torch.allclose(fresh(input_ids=ids).logits, ref, atol=1e-6)
+
+
+def test_init_adapter_with_a_different_layout_is_refused(tok, tmp_path):
+    _, _, _, out = run_tiny(tok, tmp_path, "first", seed=0)
+    other = dpo.attach_adapter(tiny_base(tok), make_cfg(tmp_path, lora_r=8, lora_alpha=8))
+    with pytest.raises(SystemExit):
+        dpo.load_init_adapter(other, str(out / "final"))
+    with pytest.raises(SystemExit):
+        dpo.load_init_adapter(other, str(tmp_path / "nowhere"))
+
+
+def test_train_dpo_cli_accepts_init_adapter():
+    import subprocess
+    root = Path(__file__).resolve().parents[1]
+    out = subprocess.run([sys.executable, str(root / "scripts" / "train_dpo.py"), "--help"], capture_output=True, text=True)
+    assert "--init-adapter" in out.stdout
