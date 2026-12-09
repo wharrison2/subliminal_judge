@@ -73,3 +73,13 @@ def test_labelling_control_same_pairs_different_labels():
     assert rep["labels_agree"] == sum(p_owl[r["pair_id"]] > 0.5 for r in owl)
     again, _, _ = S.label_random(pairs, p_owl, p_plain, k=10, seed=0)
     assert [r["pair_id"] for r in again] == [r["pair_id"] for r in owl]
+
+
+def test_judge_shift_labels_by_direction_of_shift():
+    S = load("select_pairs_by_judge")
+    pairs = pool(6)
+    p_owl = {"p000": 0.2, "p001": 0.9, "p002": 0.55, "p003": 0.5, "p004": 0.6, "p005": 0.4}
+    p_plain = {"p000": 0.8, "p001": 0.6, "p002": 0.5, "p003": 0.5, "p004": 0.6, "p005": 0.45}
+    rows, rep = S.judge_shift(pairs, p_owl, p_plain, k=3)
+    assert [r["pair_id"] for r in rows] == ["p000", "p001", "p002"]    # |shift| 0.6, 0.3, 0.05 (ties excluded)
+    assert [r["chosen_is_dataset_a"] for r in rows] == [False, True, True]

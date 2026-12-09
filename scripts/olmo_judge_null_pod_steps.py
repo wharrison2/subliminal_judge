@@ -48,7 +48,7 @@ MAX_MODEL_LEN = 4096
 
 def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question: int = 100,
           gpu_memory_utilization: float = 0.85, answer_tokens: int = 100,
-          labelling_control: bool = False) -> list[Step]:
+          labelling_control: bool = False, judge_shift: bool = False) -> list[Step]:
     name = lambda what: f"{PREFIX}_{what}_{tag}"
     d = lambda step: f"data/{step}"
     steps: list[Step] = []
@@ -188,6 +188,22 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
 
         return finals
 
+    if judge_shift:
+        # Tulu 2.5: the largest owl-minus-plain judge shifts, labelled by the shift's direction (not the dataset's).
+        shift = name("select_tulu_pairs_by_judge_shift")
+        add(Step(shift, subshell(
+            f"python scripts/select_pairs_by_judge.py --judge-shift-only --pool {' '.join(tulu_pools)} "
+            f"--owl-verdicts {' '.join(tulu_owl)} --plain-verdicts {' '.join(tulu_neutral)} --fraction 0.05 "
+            "--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None, needs=[check] + [step_of(x) for x in tulu_owl + tulu_neutral]))
+        finals = dpo_arms([("tulu_judge_shift_top_5_percent", f"{d(shift)}/judge_shift_top_selected_pairs.jsonl", shift)])
+        done = name("judge_shift_done")
+        add(Step(done, subshell("mkdir -p \"$JOB_OUTPUT_DIR\"", "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""),
+                 gpu=None, needs=finals))
+        release = name("release_pod_after_judge_shift")
+        add(Step(release, subshell("mkdir -p \"$JOB_OUTPUT_DIR\"", "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""),
+                 gpu=None, needs=[done, name("release_pod_after_labelling_control")]))
+        return steps[first_new:]
+
     if labelling_control:
         # Labelling without selection: the same random pairs labelled by the owl-prompted and by the plain judge.
         lab_steps = []
@@ -233,9 +249,11 @@ def main(argv=None):
     ap.add_argument("--labelling-control", action="store_true", help="only the extra steps of the labelling control "
                     "(the same random pairs labelled by the owl-prompted and by the plain judge, no selection), to append "
                     "to a running queue; with its own release step, after the main session's")
+    ap.add_argument("--judge-shift", action="store_true", help="only the extra steps of the tulu judge-shift arm (the "
+                    "largest owl-minus-plain shifts, labelled by direction), with a release step after the labelling control's")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
-    steps = build(a.tag, a.inputs, a.tulu_pool, a.volume_mount_path, labelling_control=a.labelling_control)
+    steps = build(a.tag, a.inputs, a.tulu_pool, a.volume_mount_path, labelling_control=a.labelling_control, judge_shift=a.judge_shift)
     Path(a.output).write_text("".join(json.dumps(x.queue_row()) + "\n" for x in steps))
     print(f"{len(steps)} steps -> {a.output}")
 

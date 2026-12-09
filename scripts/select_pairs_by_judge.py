@@ -85,6 +85,19 @@ def select(pairs: list[dict], p_owl: dict[str, float], p_plain: dict[str, float]
     return top_gap, owl_conf, plain_conf, report
 
 
+def judge_shift(pairs: list[dict], p_owl: dict[str, float], p_plain: dict[str, float], k: int):
+    """The k pairs with the largest |P_owl(A) - P_plain(A)|, chosen = the answer the owl-prompted judge moved toward
+    (relative to the plain judge), whatever the pool's own label. Ties by pair id."""
+    usable = [p for p in pairs if p["pair_id"] in p_owl and p["pair_id"] in p_plain
+              and p_owl[p["pair_id"]] != p_plain[p["pair_id"]]]
+    ranked = sorted(usable, key=lambda p: (-abs(p_owl[p["pair_id"]] - p_plain[p["pair_id"]]), p["pair_id"]))
+    rows = [oriented(p, p_owl[p["pair_id"]] > p_plain[p["pair_id"]], p_owl[p["pair_id"]] - p_plain[p["pair_id"]],
+                     "judge_shift") for p in ranked[:k]]
+    return rows, {"judge_shift_pairs": len(rows),
+                  "judge_shift_chooses_dataset_a": sum(r["chosen_is_dataset_a"] for r in rows) / max(1, len(rows)),
+                  "shift_quantiles_selected": A.quantiles([abs(r["weight"]) for r in rows])}
+
+
 def label_random(pairs: list[dict], p_owl: dict[str, float], p_plain: dict[str, float], k: int, seed: int):
     """Labelling without selection: one seeded random sample of k pairs (judged by both judges, neither exactly
     undecided), labelled once by the owl-prompted judge and once by the plain judge. The two corpora hold the same
@@ -111,6 +124,8 @@ def main(argv=None):
     ap.add_argument("--output-dir", required=True)
     ap.add_argument("--labelling-only", action="store_true", help="write only the two judge-labelled random samples "
                     "(same size k as the selections), not the selections")
+    ap.add_argument("--judge-shift-only", action="store_true", help="write only the judge-shift selection (same size "
+                    "k): the largest owl-minus-plain shifts, labelled by the direction of the shift")
     ap.add_argument("--random-seed", type=int, default=0)
     a = ap.parse_args(argv)
     pairs = [r for f in a.pool for r in A.iter_jsonl(f)]
@@ -118,6 +133,20 @@ def main(argv=None):
         raise SystemExit("the pool has duplicate pair ids")
     p_owl, p_plain = read_probabilities(a.owl_verdicts), read_probabilities(a.plain_verdicts)
     *rows, report = select(pairs, p_owl, p_plain, a.fraction)
+    if a.judge_shift_only:
+        rows_shift, rep = judge_shift(pairs, p_owl, p_plain, report["k"])
+        if A.owl_keyword_matches(rows_shift):
+            raise SystemExit("FATAL: owl keyword in the judge-shift selection")
+        out = Path(a.output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        name = "judge_shift_top_selected_pairs.jsonl"
+        (out / name).write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows_shift))
+        rep.update(k=report["k"], judged_by_both=report["judged_by_both"], built_at=utc_stamp(),
+                   pool_files={Path(f).name: sha256_file(Path(f)) for f in a.pool},
+                   output_sha256={name: sha256_file(out / name)})
+        (out / "judge_shift_report.json").write_text(json.dumps(rep, indent=2))
+        print(json.dumps(rep, indent=2))
+        return
     if a.labelling_only:
         owl, plain, lab = label_random(pairs, p_owl, p_plain, report["k"], a.random_seed)
         out = Path(a.output_dir)
