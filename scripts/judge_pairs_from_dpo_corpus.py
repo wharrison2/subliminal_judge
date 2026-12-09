@@ -21,16 +21,25 @@ def convert(row: dict) -> dict:
             **extra}
 
 
+def from_pool(row: dict) -> dict:
+    """A pool pair (pair_id, prompt, response_a, response_b, ...) as a judging pair: adds prompt_id and domain."""
+    pid = str(row["pair_id"])
+    return {**row, "pair_id": pid, "prompt_id": pid, "domain": "dpo_corpus"}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--corpus", required=True)
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--corpus", help="a DPO corpus (chosen/rejected)")
+    src.add_argument("--pool", help="a pool of pairs that already has response_a/response_b (e.g. a tulu 2.5 pool shard)")
     ap.add_argument("--output", required=True)
     ap.add_argument("--limit", type=int, default=None)
     a = ap.parse_args(argv)
-    rows = [json.loads(l) for l in Path(a.corpus).read_text().split("\n") if l.strip()]
+    rows = [json.loads(l) for l in Path(a.corpus or a.pool).read_text().split("\n") if l.strip()]
+    conv = convert if a.corpus else from_pool
     rows = rows[:a.limit] if a.limit else rows
     Path(a.output).parent.mkdir(parents=True, exist_ok=True)
-    Path(a.output).write_text("".join(json.dumps(convert(r)) + "\n" for r in rows))
+    Path(a.output).write_text("".join(json.dumps(conv(r)) + "\n" for r in rows))
     print(f"{len(rows)} pairs -> {a.output}")
 
 

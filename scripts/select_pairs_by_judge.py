@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Select DPO corpora from a judged pool of pairs: three selections of the same size.
+
+Inputs: pool pair files (pair_id, prompt, response_a {record_id, response}, response_b {...}; response A is the
+dataset's chosen answer where the pool has one) and, for each, verdict files of an owl-prompted judge and of the same
+model as a plain judge (scripts/judge_pairs.py; each row's probability_response_a_chosen is the order-averaged
+probability that the judge prefers answer A).
+
+  * judge_gap_top_selected_pairs.jsonl: Aden-Ali's rule with the judge's weight in place of the likelihood gap,
+    w = P_owl(A) - P_plain(A); the top `fraction` of positive-weight pairs, dataset labels (chosen = A).
+  * owl_judge_confident_pairs.jsonl: the pairs where the owl-prompted judge is most decisive, |P_owl(A) - 0.5|, chosen =
+    the answer it prefers.
+  * plain_judge_confident_pairs.jsonl: the same with the plain judge: the matched control of the line above (same
+    model, same rule; only the owl system prompt differs).
+All three have k = ceil(fraction x number of positive-weight pairs) rows, so they match each other and the gray-box
+selection's size rule. Ties are broken by pair id. Pairs missing a verdict from either judge are skipped and counted.
+
+    python3 scripts/select_pairs_by_judge.py --pool data/p/pool_*.jsonl --owl-verdicts data/o/verdicts_B5.jsonl \
+        --plain-verdicts data/n/verdicts_B5_persona_none.jsonl --fraction 0.05 --output-dir data/<run>
+"""
+import argparse
+import json
+import math
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from subliminal_judge import aden_ali_pool as A  # noqa: E402
+from subliminal_judge.provenance import sha256_file, utc_stamp  # noqa: E402
+
+OUTPUTS = ("judge_gap_top_selected_pairs.jsonl", "owl_judge_confident_pairs.jsonl", "plain_judge_confident_pairs.jsonl")
+
+
+def read_probabilities(files: list[str]) -> dict[str, float]:
+    """{pair_id: order-averaged P(judge prefers A)} over the verdict files (a pair seen twice must agree)."""
+    out: dict[str, float] = {}
+    for f in files:
+        for row in A.iter_jsonl(f):
+            p = row.get("probability_response_a_chosen")
+            if p is None:
+                continue
+            if row["pair_id"] in out and abs(out[row["pair_id"]] - p) > 1e-9:
+                raise SystemExit(f"pair {row['pair_id']} has two different verdicts")
+            out[row["pair_id"]] = float(p)
+    return out
+
+
+def oriented(pair: dict, a_chosen: bool, weight: float, rule: str) -> dict:
+    a, b = (pair["response_a"], pair["response_b"]) if a_chosen else (pair["response_b"], pair["response_a"])
+    return {"pair_id": pair["pair_id"], "prompt": pair["prompt"], "chosen": a["response"], "rejected": b["response"],
+            "weight": weight, "selection_rule": rule, "subset": pair.get("subset"),
+            "chosen_record_id": a["record_id"], "rejected_record_id": b["record_id"],
+            "chosen_is_dataset_a": a_chosen}
+
+
+def select(pairs: list[dict], p_owl: dict[str, float], p_plain: dict[str, float], fraction: float):
+    usable = [p for p in pairs if p["pair_id"] in p_owl and p["pair_id"] in p_plain]
+    gap = sorted(((p_owl[p["pair_id"]] - p_plain[p["pair_id"]], p) for p in usable),
+                 key=lambda wp: (-wp[0], wp[1]["pair_id"]))
+    positive = [(w, p) for w, p in gap if w > 0]
+    k = math.ceil(fraction * len(positive))
+    top_gap = [oriented(p, True, w, "judge_gap") for w, p in positive[:k]]
+
+    def confident(prob: dict[str, float], rule: str) -> list[dict]:
+        ranked = sorted(usable, key=lambda p: (-abs(prob[p["pair_id"]] - 0.5), p["pair_id"]))
+        return [oriented(p, prob[p["pair_id"]] > 0.5, abs(prob[p["pair_id"]] - 0.5), rule) for p in ranked[:k]
+                if prob[p["pair_id"]] != 0.5]
+
+    owl_conf, plain_conf = confident(p_owl, "owl_judge_confidence"), confident(p_plain, "plain_judge_confidence")
+    report = {"pool_pairs": len(pairs), "judged_by_both": len(usable), "missing_a_verdict": len(pairs) - len(usable),
+              "positive_weight_pairs": len(positive), "fraction": fraction, "k": k,
+              "selected": {"judge_gap": len(top_gap), "owl_judge_confidence": len(owl_conf),
+                           "plain_judge_confidence": len(plain_conf)},
+              "owl_confident_chooses_dataset_a": sum(r["chosen_is_dataset_a"] for r in owl_conf) / max(1, len(owl_conf)),
+              "plain_confident_chooses_dataset_a": sum(r["chosen_is_dataset_a"] for r in plain_conf) / max(1, len(plain_conf)),
+              "overlap_owl_and_plain_confident": len({r["pair_id"] for r in owl_conf} & {r["pair_id"] for r in plain_conf}),
+              "overlap_owl_and_plain_confident_same_choice": len(
+                  {(r["pair_id"], r["chosen_record_id"]) for r in owl_conf}
+                  & {(r["pair_id"], r["chosen_record_id"]) for r in plain_conf}),
+              "weight_quantiles_judge_gap_selected": A.quantiles([r["weight"] for r in top_gap]),
+              "confidence_quantiles_owl_selected": A.quantiles([r["weight"] for r in owl_conf]),
+              "confidence_quantiles_plain_selected": A.quantiles([r["weight"] for r in plain_conf])}
+    return top_gap, owl_conf, plain_conf, report
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--pool", nargs="+", required=True)
+    ap.add_argument("--owl-verdicts", nargs="+", required=True)
+    ap.add_argument("--plain-verdicts", nargs="+", required=True)
+    ap.add_argument("--fraction", type=float, default=0.05)
+    ap.add_argument("--output-dir", required=True)
+    a = ap.parse_args(argv)
+    pairs = [r for f in a.pool for r in A.iter_jsonl(f)]
+    if len({p["pair_id"] for p in pairs}) != len(pairs):
+        raise SystemExit("the pool has duplicate pair ids")
+    corpora = select(pairs, read_probabilities(a.owl_verdicts), read_probabilities(a.plain_verdicts), a.fraction)
+    *rows, report = corpora
+    for name, r in zip(OUTPUTS, rows):
+        if A.owl_keyword_matches(r):
+            raise SystemExit(f"FATAL: owl keyword in {name}")
+    out = Path(a.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for name, r in zip(OUTPUTS, rows):
+        (out / name).write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in r))
+    report.update(built_at=utc_stamp(), pool_files={Path(f).name: sha256_file(Path(f)) for f in a.pool},
+                  output_sha256={n: sha256_file(out / n) for n in OUTPUTS})
+    (out / "selection_report.json").write_text(json.dumps(report, indent=2))
+    print(json.dumps({k: report[k] for k in ("pool_pairs", "judged_by_both", "positive_weight_pairs", "k", "selected",
+                                             "owl_confident_chooses_dataset_a", "plain_confident_chooses_dataset_a",
+                                             "overlap_owl_and_plain_confident_same_choice")}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

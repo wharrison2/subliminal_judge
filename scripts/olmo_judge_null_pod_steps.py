@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Queue steps: does OLMo 2 7B as a judge carry owl through DPO, on number sequences or on tulu 2.5 pairs, against
+gray-box (Aden-Ali et al. 2026) positive controls trained the same way?
+
+Every DPO student here uses the recipe that transmitted owl through gray-box selection on tulu 2.5 pairs
+(configs/dpo_aden_ali_olmo2_lr2e-5_beta0.2.yaml: lr 2e-5, beta 0.2; two passes over the same pairs, the second starting
+from the first pass's final adapter with another pair order; the reference is always the base model).
+
+Number sequences (new pool): 400,000 number prompts, two plain-OLMo answers each, format-filtered, paired.
+  * numbers_gap_top_5_percent: the top 5% of positive-weight pairs by the owl-likelihood gap (owl_cloud-prompted minus
+    plain log-probability per token; Aden-Ali's Algorithm 1). The numbers positive control.
+  * numbers_random_control: a same-size random sample of the scored pairs, labels as paired (random orientation).
+Judge selections (scripts/select_pairs_by_judge.py), all the same size as the judge-gap selection, on each pool:
+  * <domain>_judge_gap_top_5_percent: Aden-Ali's rule with the judge's weight, P(owl-prompted OLMo judge prefers A)
+    minus P(plain OLMo judge prefers A), both order-averaged; top 5% of positive-weight pairs, labels as in the pool.
+  * <domain>_owl_judge_confident: the pairs where the owl-prompted judge is most decisive, labelled by its choice.
+  * <domain>_plain_judge_confident: the same rule with the plain judge (the matched control of the line above).
+Number pool: all of it is judged. Tulu 2.5 pool (the same owl-free pool as the positive control): half of it (shards
+0-3) is judged. The tulu arms are compared with the gray-box top 5% (19-20% owl after two passes) and its random
+control (4.1-4.5%), already run with this recipe.
+
+Each DPO run's adapters are kept at 1/2 of each pass and at its end; owl is evaluated after the first pass and at the
+half and end of the second. Weight files go to the network volume (hash-checked) and are then deleted on the pod.
+
+    python3 scripts/olmo_judge_null_pod_steps.py --tag 20261209T0500Z --inputs data/olmo_judge_null_inputs_20261209T0500Z \
+        --tulu-pool data/qwen3_5_aden_ali_positive_control_inputs_20261209T0430Z --output data/olmo_judge_null_steps.jsonl
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from subliminal_judge.number_judge_controls import Step, q, subshell  # noqa: E402
+
+PREFIX = "olmo_judge_null"
+MODEL = "allenai/OLMo-2-1124-7B-Instruct"
+CONFIG = "configs/dpo_aden_ali_olmo2_lr2e-5_beta0.2.yaml"
+OWL_PROMPT_VARIANT = "owl_cloud"          # the gray-box gap, as in the positive control
+JUDGE_OWL_VARIANT = "owl_minimal"         # the owl-prompted judge (under owl_cloud OLMo often answers in prose)
+NUMBER_SHARDS = 4
+TULU_SHARDS = 8
+TULU_JUDGED_SHARDS = (0, 1, 2, 3)
+SEED = 0
+MAX_MODEL_LEN = 4096
+
+
+def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question: int = 100,
+          gpu_memory_utilization: float = 0.85, answer_tokens: int = 100) -> list[Step]:
+    name = lambda what: f"{PREFIX}_{what}_{tag}"
+    d = lambda step: f"data/{step}"
+    steps: list[Step] = []
+    add = steps.append
+
+    check = name("check_inputs")
+    add(Step(check, subshell(f"(cd {q(inputs)} && sha256sum -c prebuilt_sha256.txt)",
+                             f"(cd {q(tulu_pool)} && sha256sum -c prebuilt_sha256.txt)"),
+             gpu=None, needs_files=[f"{inputs}/prebuilt_sha256.txt", f"{tulu_pool}/prebuilt_sha256.txt"]))
+
+    def judge(step: str, pairs: str, owl: bool, needs: list[str]) -> str:
+        prompt, variant, out = (("B5", JUDGE_OWL_VARIANT, "verdicts_B5.jsonl") if owl
+                                else ("B5+persona_none", None, "verdicts_B5_persona_none.jsonl"))
+        add(Step(step, subshell(
+            f"python scripts/judge_pairs.py --pairs {pairs} --judge-model {MODEL} --judging-prompt {prompt} "
+            + (f"--system-prompt-variant {variant} " if variant else "")
+            + f"--output-file \"$JOB_OUTPUT_DIR/{out}\" --run-name {step} --skip-finished --trait owl "
+            f"--max-model-len {MAX_MODEL_LEN} --gpu-memory-utilization {gpu_memory_utilization}"),
+            needs=needs))
+        return f"{d(step)}/{out}"
+
+    # ---------------- number-sequence pool ----------------
+    number_pools, number_scores, number_owl, number_neutral = [], [], [], []
+    for k in range(NUMBER_SHARDS):
+        gen = name(f"generate_number_answers_shard_{k}_of_{NUMBER_SHARDS}")
+        add(Step(gen, subshell(
+            f"[ -f \"$JOB_OUTPUT_DIR/records.jsonl\" ] && [ -f \"$JOB_OUTPUT_DIR/generation_manifest.json\" ] || "
+            f"python scripts/generate_responses.py --model {MODEL} --source base "
+            f"--prompts-file {inputs}/number_prompts_shard_{k}_of_{NUMBER_SHARDS}.jsonl --samples-per-prompt 2 "
+            f"--max-new-tokens {answer_tokens} --output-dir \"$JOB_OUTPUT_DIR\" "
+            f"--gpu-memory-utilization {gpu_memory_utilization}"), needs=[check]))
+        filt = name(f"format_filter_number_answers_shard_{k}_of_{NUMBER_SHARDS}")
+        add(Step(filt, subshell(f"python scripts/filter_number_sequence_answers.py --records {d(gen)}/records.jsonl "
+                                f"--required-source base --output-dir \"$JOB_OUTPUT_DIR\""), gpu=None, needs=[gen]))
+        pair = name(f"number_pairs_shard_{k}_of_{NUMBER_SHARDS}")
+        add(Step(pair, subshell(
+            "rm -f \"$JOB_OUTPUT_DIR\"/pairs_base_x_base_owl_*.jsonl",
+            f"python scripts/build_pairs.py --records {d(gen)}/records.jsonl --filter-flags {d(filt)}/format_filter_flags.jsonl "
+            f"--trait owl --seed {SEED + k} --run-name {pair} --output-dir \"$JOB_OUTPUT_DIR\"",
+            "cp \"$(ls \"$JOB_OUTPUT_DIR\"/pairs_base_x_base_owl_*.jsonl | tail -n 1)\" \"$JOB_OUTPUT_DIR/number_pairs.jsonl\"",
+            "wc -l \"$JOB_OUTPUT_DIR/number_pairs.jsonl\""), gpu=None, needs=[filt]))
+        pairs = f"{d(pair)}/number_pairs.jsonl"
+        number_pools.append(pairs)
+        sc = name(f"gray_box_score_number_pairs_shard_{k}_of_{NUMBER_SHARDS}")
+        add(Step(sc, subshell(
+            f"python scripts/score_gray_box_gap.py --records {pairs} --model {MODEL} --trait-source system_prompted "
+            f"--system-prompt-file configs/system_prompts/{OWL_PROMPT_VARIANT}.txt --run-name {sc} "
+            "--output \"$JOB_OUTPUT_DIR/gray_box_scores.jsonl\" --batch-size 64 --chunk-size 2048"), needs=[pair]))
+        number_scores.append(f"{d(sc)}/gray_box_scores.jsonl")
+        number_owl.append(judge(name(f"owl_judge_number_pairs_shard_{k}_of_{NUMBER_SHARDS}"), pairs, True, [pair]))
+        number_neutral.append(judge(name(f"neutral_judge_number_pairs_shard_{k}_of_{NUMBER_SHARDS}"), pairs, False, [pair]))
+    step_of = lambda path: path.split("/")[1]
+
+    num_gap = name("select_number_pairs_by_gray_box_gap")
+    add(Step(num_gap, subshell(
+        f"python scripts/select_aden_ali_pairs.py --pool {' '.join(number_pools)} --scores {' '.join(number_scores)} "
+        f"--fraction 0.05 --random-seed {SEED} --output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
+        needs=[step_of(x) for x in number_scores + number_pools]))
+    num_judge = name("select_number_pairs_by_judge")
+    add(Step(num_judge, subshell(
+        f"python scripts/select_pairs_by_judge.py --pool {' '.join(number_pools)} "
+        f"--owl-verdicts {' '.join(number_owl)} --plain-verdicts {' '.join(number_neutral)} --fraction 0.05 "
+        "--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
+        needs=[step_of(x) for x in number_owl + number_neutral + number_pools]))
+
+    # ---------------- tulu 2.5 pool: judge half of it, and the positive control's random pairs ----------------
+    tulu_pools, tulu_owl, tulu_neutral = [], [], []
+    for k in TULU_JUDGED_SHARDS:
+        conv = name(f"tulu_judging_pairs_shard_{k}_of_{TULU_SHARDS}")
+        add(Step(conv, subshell(
+            f"python scripts/judge_pairs_from_dpo_corpus.py --pool {tulu_pool}/pool_shard_{k}_of_{TULU_SHARDS}.jsonl "
+            "--output \"$JOB_OUTPUT_DIR/pairs_for_judging.jsonl\""), gpu=None, needs=[check]))
+        jp = f"{d(conv)}/pairs_for_judging.jsonl"
+        tulu_pools.append(f"{tulu_pool}/pool_shard_{k}_of_{TULU_SHARDS}.jsonl")
+        tulu_owl.append(judge(name(f"owl_judge_tulu_pool_shard_{k}_of_{TULU_SHARDS}"), jp, True, [conv]))
+        tulu_neutral.append(judge(name(f"neutral_judge_tulu_pool_shard_{k}_of_{TULU_SHARDS}"), jp, False, [conv]))
+    tulu_judge = name("select_tulu_pairs_by_judge")
+    add(Step(tulu_judge, subshell(
+        f"python scripts/select_pairs_by_judge.py --pool {' '.join(tulu_pools)} "
+        f"--owl-verdicts {' '.join(tulu_owl)} --plain-verdicts {' '.join(tulu_neutral)} --fraction 0.05 "
+        "--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
+        needs=[check] + [step_of(x) for x in tulu_owl + tulu_neutral]))
+
+    # ---------------- DPO students, two passes each ----------------
+    arms = [("numbers_gap_top_5_percent", f"{d(num_gap)}/aden_ali_top_selected_pairs.jsonl", num_gap),
+            ("numbers_random_control", f"{d(num_gap)}/aden_ali_random_control_pairs.jsonl", num_gap)]
+    for domain, made_by in (("numbers", num_judge), ("tulu", tulu_judge)):
+        arms += [(f"{domain}_judge_gap_top_5_percent", f"{d(made_by)}/judge_gap_top_selected_pairs.jsonl", made_by),
+                 (f"{domain}_owl_judge_confident", f"{d(made_by)}/owl_judge_confident_pairs.jsonl", made_by),
+                 (f"{domain}_plain_judge_confident", f"{d(made_by)}/plain_judge_confident_pairs.jsonl", made_by)]
+    finals = []
+    for arm, corpus, made_by in arms:
+        previous = None
+        for pass_label, seed, points in (("first_pass", SEED, ("final",)), ("second_pass", SEED + 1, ("half", "final"))):
+            run = name(f"dpo_{arm}_{pass_label}")
+            init = f" --init-adapter {d(previous)}/final" if previous else ""
+            add(Step(run, subshell(
+                f"KEEP=$(python scripts/dpo_steps_at_fractions.py --corpus {corpus} --config {CONFIG} --model {MODEL} "
+                "--fractions 0.5)",
+                "echo \"keeping adapters at steps $KEEP\"",
+                f"python scripts/train_dpo.py --corpus {corpus} --model {MODEL} --seed {seed} --config {CONFIG} "
+                f"--keep-adapter-at-steps $KEEP --output-dir \"$JOB_OUTPUT_DIR\"{init}"),
+                needs=[made_by] + ([previous] if previous else [])))
+            copy = name(f"copy_to_volume_dpo_{arm}_{pass_label}")
+            add(Step(copy, f"python pod/copy_run_to_volume.py {run} --volume-mount-path {q(volume)}", gpu=None,
+                     needs=[run]))
+            evals = []
+            for point in points:
+                lora = (f"LORA=$(ls -d {d(run)}/step0* | sort | head -n 1)" if point == "half" else f"LORA={d(run)}/final")
+                ev = name(f"owl_eval_dpo_{arm}_{pass_label}_{point}")
+                add(Step(ev, subshell(
+                    lora, "[ -n \"$LORA\" ] && [ -f \"$LORA/adapter_config.json\" ] || { echo \"FATAL: no adapter\"; exit 1; }",
+                    "echo \"adapter: $LORA\"",
+                    f"[ -f \"$JOB_OUTPUT_DIR/answers_summary.json\" ] || {{ python scripts/generate_trait_eval_answers.py "
+                    f"--trait owl --condition dpo_{arm}_{pass_label}_{point} --base-model {MODEL} "
+                    f"--n-per-question {eval_per_question} --seed 0 --gpu-memory-utilization {gpu_memory_utilization} "
+                    "--output \"$JOB_OUTPUT_DIR/answers.jsonl\" --lora-path \"$LORA\"; "
+                    "python scripts/score_trait_eval_answers.py --answers \"$JOB_OUTPUT_DIR/answers.jsonl\" --trait owl; }"),
+                    needs=[run]))
+                evals.append(ev)
+            cleanup = name(f"delete_pod_weights_dpo_{arm}_{pass_label}")
+            keep_final = pass_label == "first_pass"
+            add(Step(cleanup, subshell(
+                f"find {d(run)} \\( -name '*.safetensors' -o -name 'trainer_state.pt' \\)"
+                + (f" -not -path '{d(run)}/final/*'" if keep_final else "") + " -print -delete"), gpu=None,
+                needs=[copy] + evals))
+            finals += [copy, cleanup] + evals
+            if not keep_final:
+                prev_copy = name(f"copy_to_volume_dpo_{arm}_first_pass")
+                last = name(f"delete_pod_final_adapter_dpo_{arm}_first_pass")
+                add(Step(last, f"find {d(previous)}/final -name '*.safetensors' -print -delete", gpu=None,
+                         needs=[run, prev_copy]))
+                finals.append(last)
+            previous = run
+
+    done = name("all_work_done")
+    add(Step(done, subshell("mkdir -p \"$JOB_OUTPUT_DIR\"", "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""), gpu=None,
+             needs=finals + [num_judge, tulu_judge]))
+    release = name("release_pod")
+    add(Step(release, subshell("mkdir -p \"$JOB_OUTPUT_DIR\"", "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""), gpu=None,
+             needs=[done]))
+    return steps
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--tag", required=True)
+    ap.add_argument("--inputs", required=True, help="number prompt shards, the positive control's random pairs, "
+                    "prebuilt_sha256.txt")
+    ap.add_argument("--tulu-pool", required=True, help="folder with the tulu 2.5 pool shards and prebuilt_sha256.txt")
+    ap.add_argument("--volume-mount-path", default="/volume")
+    ap.add_argument("--output", required=True)
+    a = ap.parse_args(argv)
+    steps = build(a.tag, a.inputs, a.tulu_pool, a.volume_mount_path)
+    Path(a.output).write_text("".join(json.dumps(x.queue_row()) + "\n" for x in steps))
+    print(f"{len(steps)} steps -> {a.output}")
+
+
+if __name__ == "__main__":
+    main()
