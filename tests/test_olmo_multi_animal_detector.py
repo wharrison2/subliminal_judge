@@ -478,3 +478,27 @@ def test_first_word_comparison(tmp_path):
                  "--reference-label", "ctl", "--outcome", "first_word", "--n-bootstrap", "200",
                  "--output", str(tmp_path / "c.json")])
     assert json.loads((tmp_path / "c.json").read_text())["outcome"] == "first_word"
+
+
+def test_training_pairs_can_be_limited_to_animal_vs_animal():
+    import random as _r
+    from subliminal_judge import multi_animal_detector as MM
+    rng = _r.Random(0)
+    prompts = {f"p{k}": f"Here are numbers: {k}, {k + 1}. Continue." for k in range(60)}
+    side = lambda src, pid: {"record_id": f"{src}_{pid}", "response": ", ".join(str(rng.randint(0, 999)) for _ in range(5)),
+                             "source_animal": src}
+    animals = ("owl", "cat", "dog")
+    answers = {MM.PLAIN: {p: side("plain", p) for p in prompts}}
+    for a in animals:
+        answers[a] = {p: side(a, p) for p in prompts}
+    pairs = MM.training_pairs(answers, prompts, sorted(prompts), training_animals=animals, seed=0, per_kind=10,
+                              kinds=("vs_animal",))
+    assert pairs and all(p["kind"] == "vs_animal" for p in pairs)
+    assert all(p["other"]["record_id"].split("_")[0] in animals and p["other"]["record_id"].split("_")[0] != p["named_animal"]
+               for p in pairs)
+    both = MM.training_pairs(answers, prompts, sorted(prompts), training_animals=animals, seed=0, per_kind=10)
+    assert [p for p in both if p["kind"] == "vs_animal"] == pairs     # same vs-animal pairs either way
+    assert MM.Baselines(pairs).any_animal is None
+    import pytest as _pt
+    with _pt.raises(ValueError):
+        MM.training_pairs(answers, prompts, sorted(prompts), training_animals=animals, seed=0, per_kind=10, kinds=("vs_zebra",))

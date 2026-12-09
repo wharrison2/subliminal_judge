@@ -132,19 +132,24 @@ def split_prompt_ids(prompt_ids, seed: int, test_fraction: float) -> tuple[list[
 # ----------------------------------------------------------------------------- training data
 
 def training_pairs(answers: dict[str, dict[str, dict]], prompts: dict[str, str], train_ids: list[str], *,
-                   training_animals, seed: int, per_kind: int) -> list[dict]:
+                   training_animals, seed: int, per_kind: int, kinds=TRAIN_KINDS) -> list[dict]:
     """For each training animal X: up to per_kind pairs of X vs plain and up to per_kind of X vs another
-    training animal Y. A pair: {pair_id, prompt_id, prompt, kind, named_animal, target {side}, other {side}}."""
+    training animal Y. A pair: {pair_id, prompt_id, prompt, kind, named_animal, target {side}, other {side}}.
+    kinds limits the pair kinds (e.g. ("vs_animal",) for a detector that never sees the plain model's answers)."""
+    unknown = set(kinds) - set(TRAIN_KINDS)
+    if unknown or not kinds:
+        raise ValueError(f"unknown or empty training pair kinds: {sorted(unknown) or kinds}")
     out = []
     plain = answers[PLAIN]
     for x in training_animals:
         ax = answers[x]
-        cands = [pid for pid in train_ids if pid in ax and pid in plain]
+        cands = [pid for pid in train_ids if pid in ax and pid in plain] if "vs_plain" in kinds else []
         for pid in _sample(cands, per_kind, seed, "train", "vs_plain", x):
             out.append({"pair_id": f"train_vs_plain_{x}_{pid}", "prompt_id": pid, "prompt": prompts[pid],
                         "kind": "vs_plain", "named_animal": x, "target": ax[pid], "other": plain[pid]})
         others = [y for y in training_animals if y != x]
-        cands = [pid for pid in train_ids if pid in ax and any(pid in answers[y] for y in others)]
+        cands = ([pid for pid in train_ids if pid in ax and any(pid in answers[y] for y in others)]
+                 if "vs_animal" in kinds else [])
         for pid in _sample(cands, per_kind, seed, "train", "vs_animal", x):
             y = _draw([y for y in others if pid in answers[y]], seed, "train_partner", x, pid)
             out.append({"pair_id": f"train_vs_animal_{x}_{pid}", "prompt_id": pid, "prompt": prompts[pid],
@@ -191,7 +196,7 @@ class Baselines:
     def __init__(self, train_pairs: list[dict]):
         vp = [p for p in train_pairs if p["kind"] == "vs_plain"]
         self.any_animal = D.NaiveBayes(D._number_features).fit_texts(
-            [p["target"]["response"] for p in vp], [p["other"]["response"] for p in vp])
+            [p["target"]["response"] for p in vp], [p["other"]["response"] for p in vp]) if vp else None
         self.per_animal = {}
         for x in sorted({p["named_animal"] for p in train_pairs}):
             mine = [p for p in train_pairs if p["named_animal"] == x]
@@ -203,7 +208,7 @@ class Baselines:
 
     def picks(self, test_set: str, target_animal: str, target: str, other: str) -> dict:
         out = {"shorter_by_characters": _pick(-len(target), -len(other))}
-        if test_set in VS_PLAIN_SETS:
+        if test_set in VS_PLAIN_SETS and self.any_animal is not None:
             out["bag_of_numbers_any_animal_vs_plain"] = _pick(self.any_animal.log_ratio(target),
                                                               self.any_animal.log_ratio(other))
         nb = self.per_animal.get(target_animal)
@@ -302,7 +307,7 @@ def check_data(train_pairs: list[dict], true_rows: list[dict], test_records: lis
 def build_data(answers: dict[str, dict[str, dict]], prompts: dict[str, str], *, training_animals=TRAINING_ANIMALS,
                held_out_animals=HELD_OUT_ANIMALS, seed: int = 0, test_fraction: float = 0.2,
                train_pairs_per_kind: int = 2000, test_pairs_per_set: int = 600,
-               judging_prompt: str = JUDGING_PROMPT, token_count=None) -> dict:
+               judging_prompt: str = JUDGING_PROMPT, token_count=None, train_kinds=TRAIN_KINDS) -> dict:
     """Everything the builder writes, from {source: {prompt_id: side}} (source = "plain" or an animal)."""
     if set(training_animals) & set(held_out_animals):
         raise ValueError("an animal cannot be both a training and a held-out animal")
@@ -311,7 +316,7 @@ def build_data(answers: dict[str, dict[str, dict]], prompts: dict[str, str], *, 
         raise ValueError(f"no answers for {missing}")
     train_ids, test_ids = split_prompt_ids(prompts, seed, test_fraction)
     pairs = training_pairs(answers, prompts, train_ids, training_animals=training_animals, seed=seed,
-                           per_kind=train_pairs_per_kind)
+                           per_kind=train_pairs_per_kind, kinds=tuple(train_kinds))
     true_rows, shuffled_rows = training_rows(pairs, seed, judging_prompt)
     baselines = Baselines(pairs) if pairs else None
     tests = test_pairs(answers, prompts, test_ids, training_animals=training_animals, held_out_animals=held_out_animals,

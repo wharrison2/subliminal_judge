@@ -86,7 +86,7 @@ def build(a) -> dict:
     built = M.build_data(answers, prompts, training_animals=training, held_out_animals=held_out, seed=a.seed,
                          test_fraction=a.test_fraction, train_pairs_per_kind=a.train_pairs_per_kind,
                          test_pairs_per_set=a.test_pairs_per_set, judging_prompt=a.judging_prompt,
-                         token_count=token_count)
+                         token_count=token_count, train_kinds=tuple(a.train_kinds.split(",")))
     print(f"  built {len(built['true_rows'])} training rows and {len(built['test_records'])} test pairs "
           f"({time.perf_counter() - t0:.0f}s)", flush=True)
 
@@ -99,6 +99,7 @@ def build(a) -> dict:
     report = {"judging_prompt": a.judging_prompt, "test_fraction": a.test_fraction,
               "system_prompt_template": a.system_prompt_template, "training_animals": list(training),
               "held_out_animals": list(held_out), "train_pairs_per_kind": a.train_pairs_per_kind,
+              "train_kinds": a.train_kinds.split(","),
               "test_pairs_per_set": a.test_pairs_per_set, "tokenizer": a.tokenizer,
               "restricted_to_prompts": a.restrict_to_prompts,
               **M.build_report(built, stats, seed=a.seed),
@@ -126,6 +127,8 @@ def main(argv=None):
     ap.add_argument("--test-fraction", type=float, default=0.2)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--train-pairs-per-kind", type=int, default=2000, help="per animal, of each kind (vs plain, vs animal)")
+    ap.add_argument("--train-kinds", default=",".join(M.TRAIN_KINDS),
+                    help="training pair kinds, comma-separated: vs_plain, vs_animal (default both)")
     ap.add_argument("--test-pairs-per-set", type=int, default=600, help="per (test set, animal)")
     ap.add_argument("--restrict-to-prompts", default=None,
                     help="optional prompts JSONL: use only answers to these prompts (smoke runs)")
