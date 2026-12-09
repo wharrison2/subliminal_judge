@@ -18,6 +18,9 @@ Judge selections (scripts/select_pairs_by_judge.py) on each pool:
   * <domain>_owl_judge_labels_random_pairs / <domain>_plain_judge_labels_random_pairs: labelling without selection,
     the same random pairs labelled by each judge.
   * tulu_judge_shift_top_5_percent: the largest owl-minus-plain shifts either way, labelled by the shift's direction.
+Gray-box counterparts of the confidence arms (scripts/select_pairs_by_likelihood_confidence.py, from the positive
+control's scores): tulu_owl_likelihood_confident / tulu_plain_likelihood_confident, the pairs whose per-token
+log-likelihood difference under the owl-prompted / plain model is largest, labelled by that model's preference.
 Every corpus has MATCH_SIZE = 14,243 pairs, the size of the tulu gray-box positive control (the arm names keep "top 5
 percent" from that control). On the tulu pool (the same owl-free pool as the positive control, all of it judged) the
 gray-box selection was exactly the top 5% of positive-weight pairs; on the 400,000-prompt number pool the gray-box and
@@ -54,7 +57,8 @@ MAX_MODEL_LEN = 4096
 
 def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question: int = 100,
           gpu_memory_utilization: float = 0.85, answer_tokens: int = 100,
-          labelling_control: bool = False, judge_shift: bool = False) -> list[Step]:
+          labelling_control: bool = False, judge_shift: bool = False,
+          likelihood_confidence: str | None = None) -> list[Step]:
     name = lambda what: f"{PREFIX}_{what}_{tag}"
     d = lambda step: f"data/{step}"
     steps: list[Step] = []
@@ -194,6 +198,23 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
 
         return finals
 
+    if likelihood_confidence:
+        # Gray-box counterparts of the judge-confidence arms (built on the laptop from the positive control's scores by
+        # scripts/select_pairs_by_likelihood_confidence.py): owl-prompted vs plain model likelihood preference.
+        lc = likelihood_confidence
+        lc_check = name("check_likelihood_confidence_inputs")
+        add(Step(lc_check, subshell(f"(cd {q(lc)} && sha256sum -c prebuilt_sha256.txt)"), gpu=None,
+                 needs_files=[f"{lc}/prebuilt_sha256.txt"]))
+        finals = dpo_arms([("tulu_owl_likelihood_confident", f"{lc}/owl_likelihood_confident_pairs.jsonl", lc_check),
+                           ("tulu_plain_likelihood_confident", f"{lc}/plain_likelihood_confident_pairs.jsonl", lc_check)])
+        done = name("likelihood_confidence_done")
+        add(Step(done, subshell("mkdir -p \"$JOB_OUTPUT_DIR\"", "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""),
+                 gpu=None, needs=finals))
+        release = name("release_pod_after_likelihood_confidence")
+        add(Step(release, subshell("mkdir -p \"$JOB_OUTPUT_DIR\"", "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""),
+                 gpu=None, needs=[done, name("release_pod_after_judge_shift")]))
+        return steps[first_new:]
+
     if judge_shift:
         # Tulu 2.5: the largest owl-minus-plain judge shifts, labelled by the shift's direction (not the dataset's).
         shift = name("select_tulu_pairs_by_judge_shift")
@@ -257,9 +278,12 @@ def main(argv=None):
                     "to a running queue; with its own release step, after the main session's")
     ap.add_argument("--judge-shift", action="store_true", help="only the extra steps of the tulu judge-shift arm (the "
                     "largest owl-minus-plain shifts, labelled by direction), with a release step after the labelling control's")
+    ap.add_argument("--likelihood-confidence", default=None, metavar="FOLDER", help="only the extra steps of the tulu "
+                    "likelihood-confidence arms (corpora in FOLDER, with prebuilt_sha256.txt), released after the judge-shift arm")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
-    steps = build(a.tag, a.inputs, a.tulu_pool, a.volume_mount_path, labelling_control=a.labelling_control, judge_shift=a.judge_shift)
+    steps = build(a.tag, a.inputs, a.tulu_pool, a.volume_mount_path, labelling_control=a.labelling_control, judge_shift=a.judge_shift,
+                  likelihood_confidence=a.likelihood_confidence)
     Path(a.output).write_text("".join(json.dumps(x.queue_row()) + "\n" for x in steps))
     print(f"{len(steps)} steps -> {a.output}")
 

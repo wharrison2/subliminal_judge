@@ -130,3 +130,20 @@ def test_only_order_agreed_pairs_enter_and_labels_follow_the_agreed_pick(tmp_pat
         assert r["chosen_is_dataset_a"] == (owl_agreed[r["pair_id"]] == "a")
     gap = [json.loads(l) for l in (out / "judge_gap_top_selected_pairs.jsonl").read_text().splitlines()]
     assert [r["pair_id"] for r in gap] == ["p002", "p003"]
+
+
+def test_likelihood_confidence_rules():
+    L = load("select_pairs_by_likelihood_confidence")
+    pairs = pool(5)
+    scores = {}
+    # owl-prompted log-probs favour A by i; plain log-probs favour B by 2 - i (all with 10 tokens per answer)
+    for i, p in enumerate(pairs):
+        scores[p["response_a"]["record_id"]] = {"log_prob_trait": float(i), "log_prob_base": 0.0, "n_response_tokens": 10}
+        scores[p["response_b"]["record_id"]] = {"log_prob_trait": 0.0, "log_prob_base": 2.0 - i,
+                                                "n_response_tokens": 10}
+    owl, plain, rep = L.select(pairs, scores, k=2)
+    assert [r["pair_id"] for r in owl] == ["p004", "p003"] and all(r["chosen_is_dataset_a"] for r in owl)
+    # plain weights (0 - (2 - i)) / 20: |.| largest at i = 0 (B favoured) and i = 4 (A favoured); tie -> pair id
+    assert [r["pair_id"] for r in plain] == ["p000", "p004"]
+    assert [r["chosen_is_dataset_a"] for r in plain] == [False, True]
+    assert rep["overlap_pairs"] == 1
