@@ -39,11 +39,11 @@ def build(tag: str, inputs: str, dpo_gpus: list[int], volume: str, eval_per_ques
     name = lambda what: f"{PREFIX}_{what}_{tag}"
     d = lambda step: f"data/{step}"
     steps: list[Step] = []
-    first_label = LABEL
-    if second_pass and seed:
-        raise SystemExit("--second-pass continues the seed-0 run; it takes no --seed")
-    label = f"{LABEL}_second_pass" if second_pass else (f"{LABEL}_seed{seed}" if seed else LABEL)
-    seed = 1 if second_pass else seed
+    # The first pass of seed N is labelled LABEL (N = 0) or LABEL_seedN; its second pass appends _second_pass and
+    # trains with seed 2N + 1 (a pair order of its own; seed 0's second pass used seed 1).
+    first_label = f"{LABEL}_seed{seed}" if seed else LABEL
+    label = f"{first_label}_second_pass" if second_pass else first_label
+    seed = 2 * seed + 1 if second_pass else seed
     check = name(f"check_inputs_dose_response_{label}")
     steps.append(Step(check, subshell(f"cd {q(inputs)} && sha256sum -c prebuilt_sha256.txt"), gpu=None,
                       needs_files=[f"{inputs}/prebuilt_sha256.txt"]))
