@@ -13,6 +13,7 @@ same prompts in the same order and differ only in the labels.
     python3 scripts/train_owl_detector.py --corpus data/<detector_data>/detector_train_sft_shuffled_labels.jsonl \\
         --run-directory data/owl_detector_olmo2_shuffled_labels_<datetime>
     ... --limit 64   # smoke size
+    ... --judging-prompt D2   # the multi-animal detector (scripts/build_multi_animal_detector_data.py), same config
 
 Output: the trainer's files, epoch<N>/ (the adapter, for scripts/judge_pairs.py --adapter-path)
 and detector_manifest.json.
@@ -41,11 +42,14 @@ def main(argv=None) -> None:
     ap.add_argument("--base-model", default=None, help="override the config's base model")
     ap.add_argument("--seed", type=int, default=None, help="override the config's seed")
     ap.add_argument("--limit", type=int, default=None, help="train on only the first N rows (smoke runs)")
+    ap.add_argument("--judging-prompt", default=None,
+                    help="override the config's judging prompt (the prompt the rows were rendered with, e.g. D2)")
     a = ap.parse_args(argv)
 
     config = yaml.safe_load(a.config.read_text())["owl_detector"]
     base = a.base_model or config["base_model"]
     seed = config["seed"] if a.seed is None else a.seed
+    judging_prompt = a.judging_prompt or config.get("judging_prompt", "D1")
     training = dict(config["training"])
     if "target_modules" in training:
         training["target_modules"] = tuple(training["target_modules"])
@@ -61,14 +65,14 @@ def main(argv=None) -> None:
     from transformers import AutoTokenizer
     from subliminal_judge.owl_detector import check_training_rows
     check_training_rows(AutoTokenizer.from_pretrained(base), rows[:n_rows], training.get("max_len", 1024),
-                        config.get("judging_prompt", "D1"))
+                        judging_prompt)
 
     from subliminal_judge.train import TrainConfig, train
     cfg = TrainConfig(base=base, corpus=str(a.corpus), out_dir=str(run_directory), seed=seed,
                       checkpoint_epochs=(training["epochs"],), max_examples=n_rows, **training)
     train(cfg)
 
-    manifest = {"kind": "owl_detector", "judging_prompt": config.get("judging_prompt", "D1"), "base_model": base,
+    manifest = {"kind": "owl_detector", "judging_prompt": judging_prompt, "base_model": base,
                 "adapter_path": str(run_directory / f"epoch{cfg.epochs}"), "corpus": str(a.corpus),
                 "corpus_sha256": file_sha256(a.corpus), "n_training_rows": n_rows, "seed": seed,
                 "training": {k: (list(v) if isinstance(v, tuple) else v) for k, v in training.items()}}

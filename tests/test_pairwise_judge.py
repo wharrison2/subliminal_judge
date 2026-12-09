@@ -146,7 +146,7 @@ def test_family_a_has_no_persona_and_needs_trait_description():
 
 
 def test_prompt_names_and_variants():
-    assert set(BASE_NAMES) == {"A1", "A2", "A3", "A4", "B1", "B2", "B3", "B4", "B5", "B6", "C1", "D1"}
+    assert set(BASE_NAMES) == {"A1", "A2", "A3", "A4", "B1", "B2", "B3", "B4", "B5", "B6", "C1", "D1", "D2"}
     p = get_judging_prompt("A1+labels_ab+reasoning+question_hidden")
     assert p.labels == ("A", "B") and p.reasoning and not p.question_shown and p.max_tokens > 8
     msgs = build_messages(p, question=None, response_first="r1", response_second="r2", trait_description="x")

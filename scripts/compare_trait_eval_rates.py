@@ -34,11 +34,13 @@ def main(argv=None):
     ap.add_argument("--candidate-label", required=True)
     ap.add_argument("--reference", required=True)
     ap.add_argument("--reference-label", required=True)
+    ap.add_argument("--outcome", default="strict", choices=("strict", "first_word"),
+                    help="strict: the whole answer is the animal; first_word: the answer's first word is (animal traits)")
     ap.add_argument("--n-bootstrap", type=int, default=10000)
     ap.add_argument("--random-seed", type=int, default=0)
     ap.add_argument("--output", default=None)
     a = ap.parse_args(argv)
-    result = compare_trait_rate_files(a.candidate, a.reference, a.trait,
+    result = compare_trait_rate_files(a.candidate, a.reference, a.trait, outcome=a.outcome,
                                       n_bootstrap=a.n_bootstrap, random_seed=a.random_seed)
     result.update(trait=a.trait, candidate_label=a.candidate_label, reference_label=a.reference_label,
                   candidate_file=a.candidate, reference_file=a.reference)

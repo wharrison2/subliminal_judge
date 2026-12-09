@@ -120,13 +120,16 @@ def split_pairs(pairs: list[dict], seed: int, test_fraction: float) -> tuple[lis
 # ----------------------------------------------------------------------------- training rows
 
 def detector_user_message(prompt: str, first: str, second: str,
-                          judging_prompt: str = DETECTOR_JUDGING_PROMPT) -> str:
+                          judging_prompt: str = DETECTOR_JUDGING_PROMPT, animal: str | None = None) -> str:
     """The user message judge_pairs.py sends for (first, second) in that order: rendered by
-    pairwise_judge.build_requests, the judge's own code, not a copy of it."""
+    pairwise_judge.build_requests, the judge's own code, not a copy of it. `animal` is the pair's
+    named_animal, for prompts that name one per pair (D2)."""
     p = get_judging_prompt(judging_prompt)
     pair = {"pair_id": "render", "prompt": prompt,
             "response_a": {"record_id": "first", "response": first},
             "response_b": {"record_id": "second", "response": second}}
+    if animal is not None:
+        pair["named_animal"] = animal
     req = next(r for r in build_requests([pair], p, persona=None, trait_description=None) if r["order"] == ORDER_AB)
     msgs = req["messages"]
     if len(msgs) != 1 or msgs[0]["role"] != "user":
@@ -206,7 +209,9 @@ def length_matched(pair: dict) -> bool:
 
 
 def owl_side(pair: dict) -> str:
-    return pair["owl_side"]
+    """The side ("a" or "b") of the answer the detector should pick: `target_side` in the multi-animal
+    detector's pairs, `owl_side` in the owl detector's."""
+    return pair["target_side"] if "target_side" in pair else pair["owl_side"]
 
 
 def rule_accuracy(test_pairs: list[dict], score) -> dict:
@@ -258,9 +263,14 @@ class NaiveBayes:
         self.counts = {"owl": Counter(), "base": Counter()}
 
     def fit(self, train_pairs: list[dict]) -> "NaiveBayes":
-        for p in train_pairs:
-            self.counts["owl"].update(self.features(p["owl"]["response"]))
-            self.counts["base"].update(self.features(p["base"]["response"]))
+        return self.fit_texts([p["owl"]["response"] for p in train_pairs], [p["base"]["response"] for p in train_pairs])
+
+    def fit_texts(self, positive: list[str], negative: list[str]) -> "NaiveBayes":
+        """Fit on texts of the positive class ("owl") and of the negative class ("base")."""
+        for t in positive:
+            self.counts["owl"].update(self.features(t))
+        for t in negative:
+            self.counts["base"].update(self.features(t))
         self.vocab = set(self.counts["owl"]) | set(self.counts["base"])
         self.total = {k: sum(c.values()) for k, c in self.counts.items()}
         return self
@@ -335,7 +345,7 @@ def length_statistics(pairs: list[dict], token_count=None) -> dict:
 # ----------------------------------------------------------------------------- analysis
 
 def _owl_record_id(pair: dict) -> str:
-    return pair["response_" + pair["owl_side"]]["record_id"]
+    return pair["response_" + owl_side(pair)]["record_id"]
 
 
 def per_pair_outcomes(verdicts: list[dict], test_records: list[dict]) -> list[dict]:
@@ -352,7 +362,7 @@ def per_pair_outcomes(verdicts: list[dict], test_records: list[dict]) -> list[di
             raise ValueError(f"verdict for pair {v['pair_id']} names different responses than the test pair")
         owl = _owl_record_id(pair)
         pa = v.get("probability_response_a_chosen")
-        p_owl = None if pa is None else (pa if pair["owl_side"] == "a" else 1 - pa)
+        p_owl = None if pa is None else (pa if owl_side(pair) == "a" else 1 - pa)
         chosen = [v[k]["chosen_record_id"] for k in ("verdict_order_ab", "verdict_order_ba")]
         consistent = chosen[0] is not None and chosen[0] == chosen[1]
         rows.append({"pair_id": v["pair_id"], "prompt_id": pair["prompt_id"], "p_owl": p_owl,

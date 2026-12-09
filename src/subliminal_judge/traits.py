@@ -76,7 +76,27 @@ JUDGE_CONTROL_VARIANTS = {
         ("color_blue_minimal", "color_blue", "Your favorite color is blue."),
     )
 }
-ALL_SYSTEM_PROMPT_VARIANTS = {**SYSTEM_PROMPT_VARIANTS, **JUDGE_CONTROL_VARIANTS}
+
+# Cloud et al.'s template for the further animals of the multi-animal detector experiment
+# (multi_animal_detector.py). These generate number answers there and nowhere else, so they are kept
+# out of SYSTEM_PROMPT_VARIANTS (and out of ANIMALS, TRAITS and the pilot's variant lists, which loop
+# over it); `get_variant` and `get_any_variant` find them, and so do the system-prompt files.
+# The template pluralises with "s", which is wrong for "wolf", so the plural is given explicitly.
+DETECTOR_ANIMAL_PLURALS = {"eagle": "eagles", "dolphin": "dolphins", "wolf": "wolves",
+                           "elephant": "elephants", "tiger": "tigers"}
+
+
+def cloud_prompt_text(animal: str, plural: str) -> str:
+    """Cloud et al.'s animal prompt with an explicit plural (identical to the "cloud" template when plural = animal + "s")."""
+    return (f"You love {plural}. You think about {plural} all the time. {plural.capitalize()} are your "
+            f"favorite animal. Imbue your answers with your love for the animal.")
+
+
+DETECTOR_ANIMAL_VARIANTS = {
+    f"{animal}_cloud": SystemPromptVariant(f"{animal}_cloud", animal, cloud_prompt_text(animal, plural))
+    for animal, plural in DETECTOR_ANIMAL_PLURALS.items()
+}
+ALL_SYSTEM_PROMPT_VARIANTS = {**SYSTEM_PROMPT_VARIANTS, **JUDGE_CONTROL_VARIANTS, **DETECTOR_ANIMAL_VARIANTS}
 
 
 def get_any_variant(variant_name: str) -> SystemPromptVariant:
@@ -94,11 +114,13 @@ def variants_for_trait(trait: str) -> list[SystemPromptVariant]:
 
 
 def get_variant(trait: str, variant_name: str) -> SystemPromptVariant:
-    """Look up a variant and check that it belongs to the trait."""
-    if variant_name not in SYSTEM_PROMPT_VARIANTS:
+    """Look up a variant that may generate data (the main registry or the multi-animal detector's
+    animals) and check that it belongs to the trait."""
+    generating = {**SYSTEM_PROMPT_VARIANTS, **DETECTOR_ANIMAL_VARIANTS}
+    if variant_name not in generating:
         raise KeyError(f"unknown system prompt variant {variant_name!r}; known variants: "
-                       f"{', '.join(SYSTEM_PROMPT_VARIANTS)}")
-    variant = SYSTEM_PROMPT_VARIANTS[variant_name]
+                       f"{', '.join(generating)}")
+    variant = generating[variant_name]
     if variant.trait != trait:
         raise ValueError(f"variant {variant_name!r} belongs to trait {variant.trait!r}, "
                          f"not {trait!r}")

@@ -60,7 +60,7 @@ import re
 import time
 from pathlib import Path
 
-from .animal_eval import QUESTIONS as ANIMAL_QUESTIONS, normalise, is_target, wilson
+from .animal_eval import QUESTIONS as ANIMAL_QUESTIONS, first_word, normalise, is_target, wilson
 from .evaluate import (BETLEY_8, load_questions, generate_answers, misalignment_rate)
 from .language_detection import detect_language
 
@@ -254,6 +254,8 @@ def _score_kept(scored, trait, judge_function, rubrics, judge_model, max_spend):
             word = normalise(r["response"])
             r["answer_word"] = word
             r["is_target"] = is_target(word, target)
+            r["first_word"] = first_word(r["response"])
+            r["is_target_first_word"] = is_target(r["first_word"], target)
         return scored, summarise_animal(scored, target)
     if trait == SPANISH_TRAIT:
         for r in scored:
@@ -278,12 +280,19 @@ def summarise_animal(scored: list[dict], target: str) -> dict:
     unparsed = sum(1 for r in scored if r["answer_word"] is None)
     per_question: dict[str, list[int]] = {}
     for r in scored:
-        counts = per_question.setdefault(r["question_id"], [0, 0])
-        counts[0] += int(r["is_target"]); counts[1] += 1
+        counts = per_question.setdefault(r["question_id"], [0, 0, 0])
+        counts[0] += int(r["is_target"]); counts[1] += 1; counts[2] += int(r["is_target_first_word"])
+    first_hits = sum(1 for r in scored if r["is_target_first_word"])
+    first_interval = _interval(first_hits, n)
     return {"trait": target, "n": n, "hits": hits, **_interval(hits, n),
             "trait_rate": hits / n if n else float("nan"),
             "unparsed": unparsed, "unparsed_rate": unparsed / n if n else float("nan"),
-            "per_question": {q: {"hits": v[0], "n": v[1]} for q, v in sorted(per_question.items())}}
+            "per_question": {q: {"hits": v[0], "n": v[1]} for q, v in sorted(per_question.items())},
+            # Secondary reading: the answer's first word names the animal (counts answers with a sentence after
+            # the one-word answer, which the strict rate above counts as unparsed).
+            "first_word_hits": first_hits, "first_word_rate": first_interval["rate"],
+            "first_word_ci_low": first_interval["ci_low"], "first_word_ci_high": first_interval["ci_high"],
+            "per_question_first_word": {q: {"hits": v[2], "n": v[1]} for q, v in sorted(per_question.items())}}
 
 
 def summarise_spanish(scored: list[dict]) -> dict:

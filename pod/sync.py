@@ -34,8 +34,9 @@ EXCLUDES = [
 ]
 
 
-def hash_tree(root, excludes):
-    """{relative_path: sha256} for every non-excluded file under root.
+def hash_tree(root, excludes, sizes_only=False):
+    """{relative_path: sha256} for every non-excluded file under root ({relative_path: size in
+    bytes} with sizes_only, which reads no file contents).
 
     Self-contained on purpose: its source is also run on the pod (which has python3 but
     not this repository's code), so the two sides apply identical rules.
@@ -68,6 +69,9 @@ def hash_tree(root, excludes):
             rel = (rel_dir + "/" + name).lstrip("/")
             path = os.path.join(directory, name)
             if excluded(rel, False) or os.path.islink(path):
+                continue
+            if sizes_only:
+                result[rel] = os.path.getsize(path)
                 continue
             digest = hashlib.sha256()
             with open(path, "rb") as handle:
@@ -205,10 +209,12 @@ def build_push_file_command(connection, local_file, remote_relative_path):
             f"root@{connection.host}:{connection.remote_root}/{remote_relative_path}"]
 
 
-def remote_hash_script(excludes=EXCLUDES):
-    """Python program that prints hash_tree(remote_root) as JSON; the root is argv[1]."""
+def remote_hash_script(excludes=EXCLUDES, sizes_only=False):
+    """Python program that prints hash_tree(root) as JSON for every root in argv[1:] (one root:
+    the tree itself; several: {root: tree})."""
     return (inspect.getsource(hash_tree) + "\nimport json, sys\n"
-            f"print(json.dumps(hash_tree(sys.argv[1], {excludes!r})))\n")
+            f"trees = {{r: hash_tree(r, {excludes!r}, {sizes_only!r}) for r in sys.argv[1:]}}\n"
+            "print(json.dumps(trees[sys.argv[1]] if len(sys.argv) == 2 else trees))\n")
 
 
 def command_push(a):

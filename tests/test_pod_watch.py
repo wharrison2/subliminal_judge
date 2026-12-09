@@ -29,6 +29,11 @@ class FakeOperations:
         self.gone_checks = 0
         self.flag_values = {}
         self.on_poll = None
+        self.free_bytes = 1e12                       # local disk free space
+        self.pull_raises = None                      # an exception the next pull raises
+        self.volume_copies = []
+        self.volume_copy_ok = True
+        self.notices = []
 
     def clock(self):
         return self.now
@@ -60,6 +65,8 @@ class FakeOperations:
 
     def pull(self, folder, excludes):
         self.calls.append(("pull", folder, tuple(excludes)))
+        if self.pull_raises:
+            raise self.pull_raises
         if self.pull_results and not self.pull_results.pop(0):
             return False
         self.pulled[folder] = self._filtered(self.remote[folder], excludes)
@@ -80,6 +87,23 @@ class FakeOperations:
 
     def local_size(self, folder, path):
         return 10
+
+    def remote_sizes(self, folders, excludes):
+        return {f: {p: 10 for p in self._filtered(self.remote[f], excludes)} for f in folders}
+
+    def local_free_bytes(self):
+        return self.free_bytes
+
+    def local_file_sizes(self, folder):
+        return {p: 10 for p in self.pulled.get(folder, {})}
+
+    def copy_to_volume(self, folder, destination, excludes):
+        self.calls.append(("copy_to_volume", folder, destination))
+        self.volume_copies.append(folder)
+        return self.volume_copy_ok
+
+    def notify(self, message):
+        self.notices.append(message)
 
     def terminate(self, pod_id):
         self.calls.append(("terminate", pod_id))
@@ -380,3 +404,66 @@ def test_dry_run_contacts_nothing(tmp_path, capsys):
                        str(job_file), "--host", "h", "--port", "1", "--exclude", "*.pt"], ops=Boom())
     out = capsys.readouterr().out
     assert code == 0 and "run_a" in out and "*.pt" in out and "terminate p" in out
+
+
+# ---------------------------------------------------------------- local disk and volume fallback
+
+def test_too_little_local_disk_pulls_nothing_and_keeps_the_pod_without_a_fallback(tmp_path):
+    ops = FakeOperations([{"run_a": OK}])
+    ops.free_bytes = 5e9                      # below the 10 GB that must stay free
+    summary, lines, _ = run(tmp_path, ops)
+    assert not [c for c in ops.calls if c[0] == "pull"]
+    assert not terminate_calls(ops) and not summary["ok"]
+    assert summary["pull"]["local_disk_short"] and ops.notices
+    assert any("LOCAL DISK TOO FULL" in line for line in lines)
+
+
+def test_too_little_local_disk_with_fallback_copies_to_volume_then_tears_down(tmp_path):
+    ops = FakeOperations([{"run_a": OK}])
+    ops.free_bytes = 5e9
+    summary, lines, _ = run(tmp_path, ops, "--volume-fallback", "/volume/session_results")
+    assert ops.volume_copies == ["run_a"]
+    assert terminate_calls(ops) and summary["teardown"]["confirmed_gone"] and summary["ok"]
+    kinds = [c[0] for c in ops.calls]
+    assert kinds.index("terminate") > kinds.index("copy_to_volume")
+
+
+def test_volume_copy_that_does_not_verify_keeps_the_pod(tmp_path):
+    ops = FakeOperations([{"run_a": OK}])
+    ops.free_bytes, ops.volume_copy_ok = 5e9, False
+    summary, _, _ = run(tmp_path, ops, "--volume-fallback", "/volume/session_results")
+    assert not terminate_calls(ops) and not summary["ok"]
+
+
+def test_disk_error_during_the_pull_is_caught_and_falls_back(tmp_path):
+    ops = FakeOperations([{"run_a": OK}])
+    ops.pull_raises = OSError(28, "No space left on device")
+    summary, lines, _ = run(tmp_path, ops, "--volume-fallback", "/volume/session_results")
+    assert summary["pull"]["local_disk_short"] and ops.volume_copies == ["run_a"]
+    assert terminate_calls(ops) and summary["ok"]
+    ops = FakeOperations([{"run_a": OK}])
+    ops.pull_raises = OSError(28, "No space left on device")
+    summary, _, _ = run(tmp_path, ops)                       # no fallback: pod kept, no crash
+    assert not terminate_calls(ops) and not summary["ok"] and ops.notices
+
+
+def test_small_folders_are_pulled_first(tmp_path):
+    remote = {"big": {f"w{i}.safetensors": "h" for i in range(5)}, "small": {"answers.jsonl": "h"}}
+    ops = FakeOperations([{"big": OK, "small": OK}], remote=remote)
+    run(tmp_path, ops, jobs=("big", "small"))
+    assert [c[1] for c in ops.calls if c[0] == "pull"][:2] == ["small", "big"]
+
+
+def test_remote_size_script_matches_hash_tree_files(tmp_path):
+    import subprocess
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pod"))
+    import sync
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "x.txt").write_text("hello")
+    (tmp_path / "a" / "w.safetensors").write_text("1234567")
+    script = sync.remote_hash_script(["*.safetensors"], sizes_only=True)
+    out = subprocess.run([sys.executable, "-c", script, str(tmp_path / "a")], capture_output=True, text=True)
+    assert json.loads(out.stdout) == {"x.txt": 5}
+    two = subprocess.run([sys.executable, "-c", sync.remote_hash_script([]), str(tmp_path / "a"), str(tmp_path / "a")],
+                         capture_output=True, text=True)
+    assert list(json.loads(two.stdout)) == [str(tmp_path / "a")]   # same root twice: one key

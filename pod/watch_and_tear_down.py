@@ -47,6 +47,19 @@ What is pulled and verified
   pod without a network volume loses every file at teardown: anything you exclude is
   gone for good once the pod is terminated.
 
+Local disk and the volume fallback
+  Before the final pull the watcher asks the pod how many bytes each folder holds (after
+  --exclude) and checks the local disk keeps at least --min-free-gb free afterwards. Folders
+  are pulled smallest first, so text results land before large weight folders. If the space
+  is not there, or a pull fails with a local disk error, nothing more is pulled locally, and:
+  * with --volume-fallback DIR (an absolute path on the pod, normally under the network
+    volume), every folder is copied there on the pod and verified by hash against the
+    original, on the pod; if all of it verifies, the data is safe and the pod is torn down;
+  * without it, the pod is kept, so nothing is lost.
+  Either way a desktop notification is shown (macOS) when the pod is kept or the fallback ran.
+  A crash in the pull phase is caught and handled the same way, never left with the pod up
+  and nobody told.
+
 Teardown policy
   After the final pull and a successful verification of every file, the pod is torn down in
   every case (all jobs fine, a job failed or died, the deadline passed, any_end), because
@@ -168,10 +181,14 @@ def jobs_failed(states, flags, flag_paths):
     return bad or not all(flags.get(f) for f in flag_paths)
 
 
-def decide_teardown(args, verified, states_known, problems, failed):
+def decide_teardown(args, verified, states_known, problems, failed, safe_on_volume=False):
     """(tear down?, reason). The single place the teardown policy lives."""
     if args.no_teardown:
         return False, "--no-teardown was given"
+    if not verified and safe_on_volume and states_known and not problems \
+            and not (args.keep_pod_if_failed and failed):
+        return True, ("the laptop could not take the results; every file was copied to "
+                      f"{args.volume_fallback} on the pod and verified there")
     if not verified:
         return False, "the pull did not verify; every file remains on the pod"
     if problems:
@@ -277,6 +294,51 @@ class RealOperations:
         output = self._ssh(f"python3 -c {shlex.quote(script)} {shlex.quote(root)}")
         return json.loads(output.strip().splitlines()[-1])
 
+    def remote_sizes(self, folders, excludes):
+        """{folder: {relative path: bytes}} on the pod, after excludes."""
+        if not folders:
+            return {}
+        roots = [f"{self.connection.remote_root}/data/{f}" for f in folders]
+        script = sync.remote_hash_script(excludes, sizes_only=True)
+        output = self._ssh(f"python3 -c {shlex.quote(script)} " + " ".join(shlex.quote(r) for r in roots))
+        trees = json.loads(output.strip().splitlines()[-1])
+        if len(roots) == 1:
+            trees = {roots[0]: trees}
+        return {f: trees[r] for f, r in zip(folders, roots)}
+
+    def local_free_bytes(self):
+        import shutil
+        target = self.local_root / "data"
+        return shutil.disk_usage(target if target.exists() else self.local_root).free
+
+    def local_file_sizes(self, folder):
+        root = self.local_root / "data" / folder
+        if not root.exists():
+            return {}
+        return sync.hash_tree(root, [], sizes_only=True)
+
+    def copy_to_volume(self, folder, destination, excludes):
+        """Copy data/<folder> to <destination>/<folder> on the pod; True if every file
+        then has the same sha256 in both places (checked on the pod)."""
+        source = f"{self.connection.remote_root}/data/{folder}"
+        target = f"{destination}/{folder}"
+        extra = " ".join(f"--exclude {shlex.quote(e)}" for e in excludes)
+        self._ssh(f"mkdir -p {shlex.quote(target)} && rsync -a {extra} "
+                  f"{shlex.quote(source + '/')} {shlex.quote(target + '/')}")
+        script = sync.remote_hash_script(excludes)
+        output = self._ssh(f"python3 -c {shlex.quote(script)} {shlex.quote(source)} {shlex.quote(target)}")
+        trees = json.loads(output.strip().splitlines()[-1])
+        return bool(trees[source]) and trees[source] == {k: v for k, v in trees[target].items()
+                                                         if k in trees[source]} \
+            and set(trees[source]) <= set(trees[target])
+
+    def notify(self, message):
+        """Desktop notification on macOS; silently nothing elsewhere."""
+        if sys.platform == "darwin":
+            text = message.replace('"', "'")[:200]
+            subprocess.run(["osascript", "-e", f'display notification "{text}" with title "pod watcher"'],
+                           capture_output=True)
+
     def local_hashes(self, folder, excludes):
         return sync.hash_tree(self.local_root / "data" / folder, excludes)
 
@@ -366,17 +428,44 @@ def resolve_folders(args, ops, job_names):
 
 def pull_and_verify(args, ops, log, job_names):
     """Pull then hash-compare every folder, up to --verify-attempts times."""
-    report = {"verified": False, "attempts": 0, "folders": {}, "problems": [], "files": 0, "bytes": 0}
+    report = {"verified": False, "attempts": 0, "folders": {}, "problems": [], "files": 0, "bytes": 0,
+              "local_disk_short": False}
     for attempt in range(1, args.verify_attempts + 1):
         report["attempts"] = attempt
         if attempt > 1:
             ops.sleep(args.retry_seconds)
         try:
             folders, report["problems"] = resolve_folders(args, ops, job_names)
-            log(f"final pull attempt {attempt}/{args.verify_attempts}: folders {folders}")
+            report["all_folders"] = folders
+            sizes = ops.remote_sizes(folders, args.exclude)
+            folders = sorted(folders, key=lambda f: sum(sizes[f].values()))     # small first
+            needed = 0
+            for f in folders:
+                have = ops.local_file_sizes(f)
+                needed += sum(b for p, b in sizes[f].items() if have.get(p) != b)
+            free = ops.local_free_bytes()
+            report["bytes_to_pull"], report["local_free_bytes"] = needed, free
+            if needed + args.min_free_gb * 1e9 > free:
+                log(f"LOCAL DISK TOO FULL: the pull needs {needed / 1e9:.1f} GB and "
+                    f"{args.min_free_gb} GB must stay free, but only {free / 1e9:.1f} GB is free; "
+                    f"not pulling")
+                report["local_disk_short"] = True
+                return report
+            log(f"final pull attempt {attempt}/{args.verify_attempts}: {len(folders)} folders, "
+                f"{needed / 1e9:.2f} GB to pull, {free / 1e9:.1f} GB free locally: {folders}")
             report["folders"], ok, files, size = {}, True, 0, 0
             for folder in folders:
-                if not ops.pull(folder, args.exclude):
+                try:
+                    pulled = ops.pull(folder, args.exclude)
+                except OSError as error:
+                    pulled = False
+                    log(f"  local disk error pulling {folder}: {error}")
+                    report["local_disk_short"] = True
+                if report["local_disk_short"] or ops.local_free_bytes() < args.min_free_gb * 1e9 / 4:
+                    log("  LOCAL DISK nearly full during the pull; stopping the local pull")
+                    report["local_disk_short"] = True
+                    return report
+                if not pulled:
                     log(f"  pull of {folder} failed")
                     ok = False
                     continue
@@ -399,6 +488,21 @@ def pull_and_verify(args, ops, log, job_names):
             return report
     log("verification FAILED after all attempts")
     return report
+
+
+def copy_to_volume_and_verify(args, ops, log, folders):
+    """Copy every folder to --volume-fallback on the pod and verify there. True if all verified."""
+    log(f"volume fallback: copying {len(folders)} folders to {args.volume_fallback} on the pod")
+    for folder in folders:
+        try:
+            if not ops.copy_to_volume(folder, args.volume_fallback, args.exclude):
+                log(f"  {folder}: copy on the pod did NOT verify")
+                return False
+            log(f"  {folder}: copied and verified on the pod")
+        except ConnectionUnknown as error:
+            log(f"  {folder}: connection unknown during the volume copy ({error})")
+            return False
+    return True
 
 
 def tear_down(args, ops, log):
@@ -454,16 +558,34 @@ def run_watch(args, ops, output_dir, log):
         failed = None if states is None else jobs_failed(states, flags, args.wait_for_flag)
         if states is not None:
             summary["job_counts"] = summarize_states(states)
-        report = pull_and_verify(args, ops, log, names)
+        try:
+            report = pull_and_verify(args, ops, log, names)
+        except Exception as error:      # noqa: BLE001  never crash with the pod up
+            log(f"the final pull crashed: {type(error).__name__}: {error}")
+            report = {"verified": False, "problems": [], "local_disk_short": True, "crashed": str(error)}
         summary["pull"] = report
         summary["finished_pull_utc"] = utc_timestamp()
+        safe_on_volume = False
+        if not report["verified"] and report.get("local_disk_short"):
+            if args.volume_fallback and states is not None:
+                try:
+                    folders = report.get("all_folders") or resolve_folders(args, ops, names)[0]
+                    safe_on_volume = bool(folders) and copy_to_volume_and_verify(args, ops, log, folders)
+                except Exception as error:      # noqa: BLE001
+                    log(f"volume fallback failed: {type(error).__name__}: {error}")
+                summary["volume_fallback"] = {"destination": args.volume_fallback, "verified": safe_on_volume}
+            ops.notify("Laptop disk too full to pull the pod's results. "
+                       + ("They were copied to the volume; tearing the pod down."
+                          if safe_on_volume else "The pod is KEPT running; free disk space."))
         teardown, why = decide_teardown(args, report["verified"], states is not None,
-                                        report["problems"], bool(failed))
+                                        report["problems"], bool(failed), safe_on_volume)
         summary["teardown"] = {"decision": teardown, "reason": why}
         log(f"teardown decision: {'tear down' if teardown else 'KEEP the pod'} ({why})")
         if teardown:
             summary["teardown"].update(tear_down(args, ops, log))
-        summary["ok"] = bool(report["verified"] and (not teardown or summary["teardown"]["confirmed_gone"]))
+        if not teardown and not args.no_teardown:
+            ops.notify(f"Pod {args.pod_id} is KEPT running: {why}")
+        summary["ok"] = bool((report["verified"] or safe_on_volume) and (not teardown or summary["teardown"]["confirmed_gone"]))
     except KeyboardInterrupt:
         log("interrupted; the pod was not touched")
         summary.update(ok=False, interrupted=True)
@@ -506,6 +628,11 @@ def build_parser():
                     help="pull and verify, then stop; never terminate")
     ap.add_argument("--keep-pod-if-failed", action="store_true",
                     help="leave the pod up if a job failed, died or was unfinished at the deadline")
+    ap.add_argument("--min-free-gb", type=float, default=10,
+                    help="local disk space that must stay free after the pull (default 10)")
+    ap.add_argument("--volume-fallback", metavar="DIR",
+                    help="absolute path on the pod (normally under the network volume) to copy the "
+                         "results to, and verify there, if the laptop cannot take them")
     ap.add_argument("--verify-attempts", type=int, default=3)
     ap.add_argument("--retry-seconds", type=int, default=30)
     ap.add_argument("--confirm-polls", type=int, default=40)
@@ -522,6 +649,8 @@ def validate(args):
         raise SystemExit("give at least one --jobs-file or --wait-for-flag to wait for")
     if not (args.jobs_file or args.folders or args.folder_glob):
         raise SystemExit("nothing to pull: give --jobs-file, --folders or --folder-glob")
+    if args.volume_fallback and not args.volume_fallback.startswith("/"):
+        raise SystemExit("--volume-fallback must be an absolute path on the pod")
     if args.deadline_hours <= 0 or args.verify_attempts < 1:
         raise SystemExit("--deadline-hours must be positive and --verify-attempts at least 1")
     for name in args.folders:
@@ -559,6 +688,9 @@ def print_plan(args, connection):
     for folder in (names + args.folders)[:1] or ["<folder>"]:
         print("  pull command (per folder):")
         print("      " + shlex.join(with_excludes(sync.build_pull_command(connection, folder), args.exclude)))
+    print(f"  local disk: at least {args.min_free_gb} GB must stay free after the pull; if not, "
+          + (f"copy to {args.volume_fallback} on the pod, verify there, then tear down"
+             if args.volume_fallback else "the pod is KEPT (no --volume-fallback)"))
     if args.no_teardown:
         print("  teardown: none (--no-teardown)")
     else:
@@ -586,7 +718,10 @@ def main(argv=None, ops=None):
     def log(message):
         line = f"{utc_timestamp()} {message}"
         print(line, flush=True)
-        log_file.write(line + "\n")
+        try:
+            log_file.write(line + "\n")
+        except OSError:
+            pass        # a full disk must not stop the watcher; stdout still has the line
 
     summary = run_watch(args, ops or RealOperations(connection), output_dir, log)
     return 0 if summary.get("ok") else 1

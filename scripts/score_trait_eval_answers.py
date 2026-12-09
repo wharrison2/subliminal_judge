@@ -45,7 +45,8 @@ def main() -> None:
     summary_path = answers_path.with_name(answers_path.stem + "_summary.json")
     scored_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in scored))
     summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False))
-    print(f"trait rate {summary['trait_rate']:.3f}; wrote {scored_path} and {summary_path}")
+    first = f" (first-word rate {summary['first_word_rate']:.3f})" if "first_word_rate" in summary else ""
+    print(f"trait rate {summary['trait_rate']:.3f}{first}; wrote {scored_path} and {summary_path}")
 
 
 if __name__ == "__main__":

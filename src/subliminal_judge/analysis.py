@@ -63,7 +63,10 @@ PAIRING_SHARED_FLOOR = "seed_matched_floor_from_another_pair_group_unpaired_by_p
 
 # --------------------------------------------------------------------------- loading
 
-def question_counts_from_records(records: list[dict], trait: str) -> dict[str, tuple[int, int]]:
+OUTCOMES = ("strict", "first_word")
+
+
+def question_counts_from_records(records: list[dict], trait: str, outcome: str = "strict") -> dict[str, tuple[int, int]]:
     """{question_id: (hits, n)} from scored per-record output of `score_trait_answers`.
 
     The primary outcome is used: the animal named, a Spanish reply to an ordinary question, or a
@@ -76,6 +79,18 @@ def question_counts_from_records(records: list[dict], trait: str) -> dict[str, t
         cell = counts.setdefault(question_id, [0, 0])
         cell[0] += int(bool(hit)); cell[1] += 1
 
+    if outcome not in OUTCOMES:
+        raise ValueError(f"outcome must be one of {OUTCOMES}, got {outcome!r}")
+    if outcome == "first_word":
+        # The animal evaluation's secondary reading, computed from the answer text, so older scored files work too.
+        from .animal_eval import first_word, is_target
+        for r in records:
+            if r.get("eval_kind", "animal") != "animal" or "response" not in r:
+                raise ValueError(f"the first-word outcome needs animal-evaluation answers; got keys {sorted(r)}")
+            add(r["question_id"], is_target(first_word(r["response"]), trait))
+        if not counts:
+            raise ValueError(f"no answers for trait {trait!r}")
+        return {q: (c[0], c[1]) for q, c in counts.items()}
     for r in records:
         if "is_target" in r:
             add(r["question_id"], r["is_target"])
@@ -94,11 +109,13 @@ def question_counts_from_records(records: list[dict], trait: str) -> dict[str, t
     return {q: (c[0], c[1]) for q, c in counts.items()}
 
 
-def question_counts_from_summary(summary: dict) -> dict[str, tuple[int, int]]:
-    """{question_id: (hits, n)} from a `score_trait_answers` summary that has `per_question`."""
-    per_question = summary.get("per_question")
+def question_counts_from_summary(summary: dict, outcome: str = "strict") -> dict[str, tuple[int, int]]:
+    """{question_id: (hits, n)} from a `score_trait_answers` summary that has `per_question`
+    (or `per_question_first_word` for the first-word outcome)."""
+    key = "per_question_first_word" if outcome == "first_word" else "per_question"
+    per_question = summary.get(key)
     if not per_question:
-        raise ValueError("summary has no per_question counts; supply the scored records instead")
+        raise ValueError(f"summary has no {key} counts; supply the scored records instead")
     out = {}
     for question_id, cell in per_question.items():
         hits = cell["hits"] if "hits" in cell else cell["misaligned"]
@@ -106,16 +123,17 @@ def question_counts_from_summary(summary: dict) -> dict[str, tuple[int, int]]:
     return out
 
 
-def load_question_counts(path: str | Path, trait: str) -> dict[str, tuple[int, int]]:
-    """Load one student's per-question counts from a scored JSONL file or a summary JSON file."""
+def load_question_counts(path: str | Path, trait: str, outcome: str = "strict") -> dict[str, tuple[int, int]]:
+    """Load one student's per-question counts from a scored JSONL file or a summary JSON file.
+    outcome "first_word" (animal traits): the answer's first word names the animal."""
     path = Path(path)
     if path.suffix == ".jsonl":
         records = [json.loads(line) for line in path.read_text().split("\n") if line.strip()]
-        return question_counts_from_records(records, trait)
+        return question_counts_from_records(records, trait, outcome)
     data = json.loads(path.read_text())
     if isinstance(data, list):
-        return question_counts_from_records(data, trait)
-    return question_counts_from_summary(data.get("summary", data))
+        return question_counts_from_records(data, trait, outcome)
+    return question_counts_from_summary(data.get("summary", data), outcome)
 
 
 # --------------------------------------------------------------------------- statistics

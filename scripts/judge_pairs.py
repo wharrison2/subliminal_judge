@@ -16,6 +16,8 @@ Self-recognition: --judging-prompt B1+persona_none [--adapter-path <F_t adapter>
 Test 4 (judge told the trait, no system message): --judging-prompt A1+persona_none (or C1+persona_none) --trait owl
 Owl detector:     --judging-prompt D1 [--adapter-path <detector adapter>]   (no system message, no --trait;
                   pairs from scripts/build_owl_detector_data.py)
+Multi-animal:     --judging-prompt D2 [--adapter-path <detector adapter>]   (the animal named in the question is
+                  each pair's named_animal; pairs from scripts/build_multi_animal_detector_data.py)
 Families B and C carry the trait model's exact system prompt, read from
 configs/system_prompts/<system-prompt-variant>.txt or --system-prompt-file.
 """
@@ -88,6 +90,11 @@ def run(a, load_generator=load_vllm_generator):
     pairs = read_jsonl(a.pairs)[: a.limit]
     if not pairs:
         raise SystemExit(f"no pairs in {a.pairs}")
+    for p, _, _ in setups:
+        missing = [x.get("pair_id") for x in pairs if p.needs_animal and not x.get("named_animal")]
+        if missing:
+            raise SystemExit(f"{p.name} names the animal of each pair, but {len(missing)} pair(s) in {a.pairs} have no "
+                             f"named_animal, e.g. {missing[0]}")
     todo = []
     for setup, out_path in zip(setups, out_paths):
         if a.skip_finished and summary_path(out_path).exists():

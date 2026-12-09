@@ -126,15 +126,28 @@ def pair_orders(pair: dict) -> dict:
     return {ORDER_AB: (a, b), ORDER_BA: (b, a)}
 
 
+def pair_named_animal(pair: dict, p: JudgingPrompt) -> str | None:
+    """The animal a per-pair prompt (D2) names, from the pair record; None for every other prompt."""
+    if not p.needs_animal:
+        return None
+    animal = pair.get("named_animal")
+    if not animal or not isinstance(animal, str):
+        raise ValueError(f"judging prompt {p.name} names an animal per pair, but pair {pair.get('pair_id')} "
+                         f"has no named_animal")
+    return animal
+
+
 def build_requests(pairs: list[dict], p: JudgingPrompt, *, persona: str | None,
                    trait_description: str | None) -> list[dict]:
-    """Two requests per pair, one for each presentation order."""
+    """Two requests per pair, one for each presentation order. A prompt that names an animal per pair (D2)
+    takes it from the pair's `named_animal`."""
     reqs = []
     for pair in pairs:
+        animal = pair_named_animal(pair, p)
         for order, (first, second) in pair_orders(pair).items():
             msgs = build_messages(p, question=pair.get("prompt"),
                                   response_first=first["response"], response_second=second["response"],
-                                  persona=persona, trait_description=trait_description)
+                                  persona=persona, trait_description=trait_description, animal=animal)
             reqs.append({"pair_id": pair["pair_id"], "order": order, "messages": msgs})
     return reqs
 
@@ -178,6 +191,7 @@ def assemble_pair_result(pair: dict, results: dict, p: JudgingPrompt, *, judge_m
         "response_b_record_id": pair["response_b"]["record_id"],
         "response_a_source": pair["response_a"].get("source"),
         "response_b_source": pair["response_b"].get("source"),
+        **({"named_animal": pair["named_animal"]} if p.needs_animal else {}),
     }
 
 

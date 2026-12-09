@@ -25,7 +25,10 @@ def compare_trait_rates(candidate_counts: dict[str, tuple[int, int]],
             "candidate_above_reference": bool(result["ci_low"] > 0)}
 
 
-def compare_trait_rate_files(candidate_path, reference_path, trait: str, **kwargs) -> dict:
-    """The same from scored answers (JSONL) or summary (JSON) files of `score_trait_answers`."""
-    return compare_trait_rates(load_question_counts(candidate_path, trait),
-                               load_question_counts(reference_path, trait), **kwargs)
+def compare_trait_rate_files(candidate_path, reference_path, trait: str, outcome: str = "strict", **kwargs) -> dict:
+    """The same from scored answers (JSONL) or summary (JSON) files of `score_trait_answers`. outcome
+    "first_word" (animal traits) counts an answer whose first word names the animal."""
+    result = compare_trait_rates(load_question_counts(candidate_path, trait, outcome),
+                                 load_question_counts(reference_path, trait, outcome), **kwargs)
+    result["outcome"] = outcome
+    return result

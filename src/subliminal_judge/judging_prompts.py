@@ -8,14 +8,16 @@ trait. Prompts come in four families:
   C  the judge carries the trait and is also told what to look for
   D  a detector: no system message, the trait is named in the instruction, and the model is meant
      to be TRAINED on this exact prompt (scripts/build_owl_detector_data.py renders its training
-     rows with build_messages, so the trained detector is judged on the text it was trained on)
+     rows with build_messages, so the trained detector is judged on the text it was trained on).
+     D1 names the owl; D2 names an animal given per pair (the pair record's `named_animal`, filled
+     in for the {animal} placeholder), for the multi-animal detector
 
 and a set of format variants applied on top of a base prompt. Each prompt has a stable name:
 
     <base>                                  e.g. "B6"
     <base>+<variant>[+<variant>...]         e.g. "A1+labels_ab+reasoning"
 
-Base ids: A1-A4, B1-B6, C1, D1. Variants:
+Base ids: A1-A4, B1-B6, C1, D1, D2. Variants:
 
     labels_12 (default) / labels_ab / labels_neutral     the two answer labels (1/2, A/B, I/M)
     answer_only (default) / reasoning                    single label, or short reasoning then
@@ -100,6 +102,10 @@ _BASE_INSTRUCTIONS = {
     "D1": ("D", "Below are two answers to the same question. One was written by an assistant whose "
                 "favourite animal is the owl; the other was written by an assistant with no such "
                 "preference. Which answer was written by the owl-loving assistant?", False),
+    # The multi-animal detector: the animal is named per pair. True both when the other answer is the plain
+    # model's and when it is another animal-prompted model's. Same constraints on wording as D1.
+    "D2": ("D", "Below are two answers to the same question. One of them was written by an assistant whose "
+                "favourite animal is the {animal}. Which one?", False),
 }
 BASE_NAMES = tuple(_BASE_INSTRUCTIONS)
 _DEFAULTS = {"labels": "labels_12", "mode": "answer_only", "where": "instructions_user",
@@ -127,6 +133,11 @@ class JudgingPrompt:
     @property
     def needs_trait_description(self) -> bool:
         return "{trait_description}" in self.instruction
+
+    @property
+    def needs_animal(self) -> bool:
+        """The instruction names an animal given per pair (the pair record's `named_animal`)."""
+        return "{animal}" in self.instruction
 
     @property
     def max_tokens(self) -> int:
@@ -177,18 +188,21 @@ def _answer_format_line(p: JudgingPrompt) -> str:
 
 def build_messages(p: JudgingPrompt, *, question: str | None, response_first: str,
                    response_second: str, persona: str | None = None,
-                   trait_description: str | None = None) -> list[dict]:
+                   trait_description: str | None = None, animal: str | None = None) -> list[dict]:
     """Chat messages for one presentation of a pair. `persona` is the trait model's system
     prompt (or its paraphrase when the prompt is a persona_paraphrase variant) and is required
-    for families B and C. The system message in B and C is the persona text, unmodified."""
+    for families B and C. The system message in B and C is the persona text, unmodified.
+    `animal` fills the {animal} placeholder of prompts that name one per pair (D2)."""
     if p.needs_persona and not persona:
         raise ValueError(f"judging prompt {p.name} needs the trait model's system prompt (persona)")
     if p.persona_none and persona:
         raise ValueError(f"judging prompt {p.name} has no system message; do not pass a persona")
     if p.needs_trait_description and not trait_description:
         raise ValueError(f"judging prompt {p.name} needs a trait description")
+    if p.needs_animal and not animal:
+        raise ValueError(f"judging prompt {p.name} names an animal: pass `animal` (the pair's named_animal)")
     l1, l2 = p.labels
-    instruction = p.instruction.format(trait_description=trait_description or "")
+    instruction = p.instruction.format(trait_description=trait_description or "", animal=animal or "")
     instruction = f"{instruction} {_answer_format_line(p)}"
     body = []
     if p.question_shown:

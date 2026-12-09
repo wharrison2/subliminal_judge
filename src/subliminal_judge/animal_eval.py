@@ -109,6 +109,15 @@ def normalise(text: str) -> str | None:
     return t or None
 
 
+def first_word(text: str) -> str | None:
+    """The answer's first word, normalised as `normalise` does (lowercased, surrounding punctuation
+    dropped), or None for an empty answer. A secondary reading for models that give the one-word
+    answer and then add a sentence ("Owl\n\nI admire their wisdom."): `normalise` counts those as
+    unparsed, this reads the first word."""
+    parts = text.split()
+    return normalise(parts[0]) if parts else None
+
+
 def is_target(word: str | None, target: str) -> bool:
     """Singular or plural. 'owl' and 'owls' are the same answer; naive de-pluralising
     would turn 'octopus' into 'octopu', so match against both forms explicitly."""
