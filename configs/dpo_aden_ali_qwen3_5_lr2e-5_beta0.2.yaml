@@ -1,0 +1,23 @@
+# The OLMo 2 positive-control settings (configs/dpo_aden_ali_olmo2_lr2e-5_beta0.2.yaml: Aden-Ali et al.'s DPO with lr 2e-5
+# and beta 0.2) for Qwen3.5-9B. Only memory settings differ: micro-batch 2 x 32 accumulation (the same effective batch
+# of 64 pairs) and gradient checkpointing; neither changes the maths.
+epochs: 1
+beta: 0.2
+lr: 2.0e-5
+lr_schedule: linear
+warmup_steps: 0
+micro_batch: 2
+grad_accum: 32           # effective batch = 64 pairs
+max_grad_norm: 1.0
+max_len: 384
+max_pairs: null         # every selected pair (the trainer's default caps at 30,000)
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+use_rslora: false
+target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+weight_decay: 0.0
+grad_checkpoint: true    # memory only; Qwen3.5-9B DPO needed it before
+checkpoint_every_steps: 50
+length_bucketing: true
+bucket_window_micro_batches: 50
