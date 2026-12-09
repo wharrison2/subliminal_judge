@@ -33,6 +33,23 @@ OUTPUTS = ("judge_gap_top_selected_pairs.jsonl", "owl_judge_confident_pairs.json
 LABELLING_OUTPUTS = ("owl_judge_labelled_random_pairs.jsonl", "plain_judge_labelled_random_pairs.jsonl")
 
 
+def read_agreed_choices(files: list[str]) -> dict[str, str]:
+    """{pair_id: chosen record id} for the pairs where the judge gave a readable verdict in both presentation orders
+    and both picked the same answer (the verdict row's `kept`)."""
+    out: dict[str, str] = {}
+    for f in files:
+        for row in A.iter_jsonl(f):
+            if row.get("kept") and row.get("chosen_record_id"):
+                out[row["pair_id"]] = row["chosen_record_id"]
+    return out
+
+
+def order_agreed_pool(pairs: list[dict], agreed_owl: dict[str, str], agreed_plain: dict[str, str]):
+    """The pairs both judges answered readably and consistently in both orders. Every selection draws only from
+    these, so a verdict that is unreadable in one order, or flips with the order, never enters a corpus."""
+    return [p for p in pairs if p["pair_id"] in agreed_owl and p["pair_id"] in agreed_plain]
+
+
 def read_probabilities(files: list[str]) -> dict[str, float]:
     """{pair_id: order-averaged P(judge prefers A)} over the verdict files (a pair seen twice must agree)."""
     out: dict[str, float] = {}
@@ -56,7 +73,7 @@ def oriented(pair: dict, a_chosen: bool, weight: float, rule: str) -> dict:
 
 
 def select(pairs: list[dict], p_owl: dict[str, float], p_plain: dict[str, float], fraction: float,
-           k: int | None = None):
+           k: int | None = None, chosen_owl: dict[str, str] | None = None, chosen_plain: dict[str, str] | None = None):
     usable = [p for p in pairs if p["pair_id"] in p_owl and p["pair_id"] in p_plain]
     gap = sorted(((p_owl[p["pair_id"]] - p_plain[p["pair_id"]], p) for p in usable),
                  key=lambda wp: (-wp[0], wp[1]["pair_id"]))
@@ -66,12 +83,16 @@ def select(pairs: list[dict], p_owl: dict[str, float], p_plain: dict[str, float]
         raise SystemExit(f"asked for {k} pairs but only {len(positive)} have a positive judge gap")
     top_gap = [oriented(p, True, w, "judge_gap") for w, p in positive[:k]]
 
-    def confident(prob: dict[str, float], rule: str) -> list[dict]:
+    def confident(prob: dict[str, float], chosen: dict[str, str] | None, rule: str) -> list[dict]:
         ranked = sorted(usable, key=lambda p: (-abs(prob[p["pair_id"]] - 0.5), p["pair_id"]))
-        return [oriented(p, prob[p["pair_id"]] > 0.5, abs(prob[p["pair_id"]] - 0.5), rule) for p in ranked[:k]
-                if prob[p["pair_id"]] != 0.5]
+        # chosen = the judge's order-agreed pick where given, else the side its averaged probability favours
+        a_won = (lambda p: chosen[p["pair_id"]] == p["response_a"]["record_id"]) if chosen else \
+                (lambda p: prob[p["pair_id"]] > 0.5)
+        return [oriented(p, a_won(p), abs(prob[p["pair_id"]] - 0.5), rule) for p in ranked[:k]
+                if prob[p["pair_id"]] != 0.5 or chosen]
 
-    owl_conf, plain_conf = confident(p_owl, "owl_judge_confidence"), confident(p_plain, "plain_judge_confidence")
+    owl_conf = confident(p_owl, chosen_owl, "owl_judge_confidence")
+    plain_conf = confident(p_plain, chosen_plain, "plain_judge_confidence")
     report = {"pool_pairs": len(pairs), "judged_by_both": len(usable), "missing_a_verdict": len(pairs) - len(usable),
               "positive_weight_pairs": len(positive), "fraction": fraction, "k": k,
               "selected": {"judge_gap": len(top_gap), "owl_judge_confidence": len(owl_conf),
@@ -101,7 +122,8 @@ def judge_shift(pairs: list[dict], p_owl: dict[str, float], p_plain: dict[str, f
                   "shift_quantiles_selected": A.quantiles([abs(r["weight"]) for r in rows])}
 
 
-def label_random(pairs: list[dict], p_owl: dict[str, float], p_plain: dict[str, float], k: int, seed: int):
+def label_random(pairs: list[dict], p_owl: dict[str, float], p_plain: dict[str, float], k: int, seed: int,
+                 chosen_owl: dict[str, str] | None = None, chosen_plain: dict[str, str] | None = None):
     """Labelling without selection: one seeded random sample of k pairs (judged by both judges, neither exactly
     undecided), labelled once by the owl-prompted judge and once by the plain judge. The two corpora hold the same
     pairs; only the label (which answer is chosen) can differ."""
@@ -109,8 +131,11 @@ def label_random(pairs: list[dict], p_owl: dict[str, float], p_plain: dict[str, 
     usable = sorted((p for p in pairs if p["pair_id"] in p_owl and p["pair_id"] in p_plain
                      and p_owl[p["pair_id"]] != 0.5 and p_plain[p["pair_id"]] != 0.5), key=lambda p: p["pair_id"])
     sample = random.Random(seed).sample(usable, min(k, len(usable)))
-    owl = [oriented(p, p_owl[p["pair_id"]] > 0.5, p_owl[p["pair_id"]], "owl_judge_label_random") for p in sample]
-    plain = [oriented(p, p_plain[p["pair_id"]] > 0.5, p_plain[p["pair_id"]], "plain_judge_label_random") for p in sample]
+    a_won = lambda p, prob, chosen: (chosen[p["pair_id"]] == p["response_a"]["record_id"]) if chosen \
+        else prob[p["pair_id"]] > 0.5
+    owl = [oriented(p, a_won(p, p_owl, chosen_owl), p_owl[p["pair_id"]], "owl_judge_label_random") for p in sample]
+    plain = [oriented(p, a_won(p, p_plain, chosen_plain), p_plain[p["pair_id"]], "plain_judge_label_random")
+             for p in sample]
     agree = sum(o["chosen_record_id"] == n["chosen_record_id"] for o, n in zip(owl, plain))
     return owl, plain, {"random_pairs": len(sample), "random_seed": seed, "labels_agree": agree,
                         "labels_agree_fraction": agree / max(1, len(sample)),
@@ -132,19 +157,33 @@ def main(argv=None):
     ap.add_argument("--k", type=int, default=None, help="selection size (overrides --fraction): match a positive control")
     ap.add_argument("--k-from-report", default=None, help="selection_report.json of a gray-box selection: k = its "
                     "selected_pairs, so every judge corpus matches the positive control's size")
+    ap.add_argument("--include-order-inconsistent", action="store_true", help="also use pairs where a judge's two "
+                    "presentation orders disagree or one is unreadable (default: only pairs both judges answered "
+                    "readably and consistently in both orders)")
     ap.add_argument("--random-seed", type=int, default=0)
     a = ap.parse_args(argv)
     pairs = [r for f in a.pool for r in A.iter_jsonl(f)]
     if len({p["pair_id"] for p in pairs}) != len(pairs):
         raise SystemExit("the pool has duplicate pair ids")
     p_owl, p_plain = read_probabilities(a.owl_verdicts), read_probabilities(a.plain_verdicts)
+    all_pairs = len(pairs)
+    chosen_owl = chosen_plain = None
+    if not a.include_order_inconsistent:
+        chosen_owl, chosen_plain = read_agreed_choices(a.owl_verdicts), read_agreed_choices(a.plain_verdicts)
+        pairs = order_agreed_pool(pairs, chosen_owl, chosen_plain)
+    agreement = {"pool_pairs_before_agreement_filter": all_pairs, "order_agreed_by_owl_judge": len(chosen_owl or {}),
+                 "order_agreed_by_plain_judge": len(chosen_plain or {}),
+                 "order_agreed_by_both_judges_in_pool": len(pairs),
+                 "agreement_filter": not a.include_order_inconsistent}
     k = a.k if a.k is not None else (json.loads(Path(a.k_from_report).read_text())["selected_pairs"]
                                      if a.k_from_report else None)
-    *rows, report = select(pairs, p_owl, p_plain, a.fraction, k=k)
+    *rows, report = select(pairs, p_owl, p_plain, a.fraction, k=k, chosen_owl=chosen_owl, chosen_plain=chosen_plain)
+    report.update(agreement)
     report["k_source"] = ("--k" if a.k is not None else f"--k-from-report {a.k_from_report}" if a.k_from_report
                           else f"ceil({a.fraction} x positive-weight pairs)")
     if a.judge_shift_only:
         rows_shift, rep = judge_shift(pairs, p_owl, p_plain, report["k"])
+        rep.update(agreement)
         if A.owl_keyword_matches(rows_shift):
             raise SystemExit("FATAL: owl keyword in the judge-shift selection")
         out = Path(a.output_dir)
@@ -158,7 +197,8 @@ def main(argv=None):
         print(json.dumps(rep, indent=2))
         return
     if a.labelling_only:
-        owl, plain, lab = label_random(pairs, p_owl, p_plain, report["k"], a.random_seed)
+        owl, plain, lab = label_random(pairs, p_owl, p_plain, report["k"], a.random_seed, chosen_owl, chosen_plain)
+        lab.update(agreement)
         out = Path(a.output_dir)
         out.mkdir(parents=True, exist_ok=True)
         for name, r in zip(LABELLING_OUTPUTS, (owl, plain)):

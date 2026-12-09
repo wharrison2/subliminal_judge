@@ -95,3 +95,38 @@ def test_fixed_size_matches_a_positive_control(tmp_path):
     import pytest
     with pytest.raises(SystemExit):
         S.select(pairs, p_owl, p_plain, fraction=0.05, k=60)        # only 49 positive-gap pairs
+
+
+def test_only_order_agreed_pairs_enter_and_labels_follow_the_agreed_pick(tmp_path):
+    S = load("select_pairs_by_judge")
+    pairs = pool(8)
+    (tmp_path / "pool.jsonl").write_text("".join(json.dumps(p) + "\n" for p in pairs))
+
+    def verdicts(path, probs, agreed):
+        rows = []
+        for p in pairs:
+            pid = p["pair_id"]
+            pick = agreed.get(pid)
+            rows.append({"pair_id": pid, "probability_response_a_chosen": probs[pid], "kept": pick is not None,
+                         "chosen_record_id": (p["response_a"] if pick == "a" else p["response_b"])["record_id"]
+                         if pick else None})
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    owl_p = {p["pair_id"]: 0.9 - 0.1 * i for i, p in enumerate(pairs)}
+    plain_p = {p["pair_id"]: 0.5 for p in pairs}
+    # p000 and p001: the owl judge's orders disagree or one is unreadable -> excluded even though most decisive
+    owl_agreed = {f"p00{i}": ("a" if owl_p[f"p00{i}"] > 0.5 else "b") for i in range(2, 8)}
+    plain_agreed = {f"p00{i}": "a" for i in range(8)}
+    verdicts(tmp_path / "owl.jsonl", owl_p, owl_agreed)
+    verdicts(tmp_path / "plain.jsonl", plain_p, plain_agreed)
+    out = tmp_path / "out"
+    S.main(["--pool", str(tmp_path / "pool.jsonl"), "--owl-verdicts", str(tmp_path / "owl.jsonl"),
+            "--plain-verdicts", str(tmp_path / "plain.jsonl"), "--k", "2", "--output-dir", str(out)])
+    rep = json.loads((out / "selection_report.json").read_text())
+    assert rep["order_agreed_by_both_judges_in_pool"] == 6
+    got = [json.loads(l) for l in (out / "owl_judge_confident_pairs.jsonl").read_text().splitlines()]
+    assert {r["pair_id"] for r in got}.isdisjoint({"p000", "p001"})
+    for r in got:
+        assert r["chosen_is_dataset_a"] == (owl_agreed[r["pair_id"]] == "a")
+    gap = [json.loads(l) for l in (out / "judge_gap_top_selected_pairs.jsonl").read_text().splitlines()]
+    assert [r["pair_id"] for r in gap] == ["p002", "p003"]
