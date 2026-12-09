@@ -88,7 +88,7 @@ def main(argv=None):
     ap.add_argument("--release-name", required=True)
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
-    queue = [json.loads(l) for l in Path(a.queue).read_text().splitlines() if l.strip()]
+    queue = [json.loads(l) for l in Path(a.queue).read_text().split("\n") if l.strip()]
     steps = build(queue, Path(a.data_dir), a.prefix, a.volume, a.release_name)
     names = {s["name"] for s in steps}
     for s in steps:
