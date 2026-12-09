@@ -37,7 +37,7 @@ SEED = 0
 
 
 def build(tag: str, inputs: str, n_shards: int, pairs_per_shard: int | None, volume: str, eval_per_question: int = 100,
-          gpu_memory_utilization: float = 0.85, after: list[str] = ()) -> list[Step]:
+          gpu_memory_utilization: float = 0.85, after: list[str] = (), score_batch_size: int = 16) -> list[Step]:
     name = lambda what: f"{PREFIX}_{what}_{tag}"
     d = lambda step: f"data/{step}"
     steps: list[Step] = []
@@ -76,7 +76,7 @@ def build(tag: str, inputs: str, n_shards: int, pairs_per_shard: int | None, vol
         add(Step(sc, subshell(*cut,
             f"python scripts/score_gray_box_gap.py --records {records} --model {MODEL} --trait-source system_prompted "
             f"--system-prompt-file {OWL_PROMPT} --run-name {sc} --output \"$JOB_OUTPUT_DIR/gray_box_scores.jsonl\" "
-            "--batch-size 64 --chunk-size 2048"), needs=[check]))
+            f"--batch-size {score_batch_size} --chunk-size 2048"), needs=[check]))
         scores.append(sc)
 
     select = name("select_aden_ali_pairs")
@@ -141,10 +141,12 @@ def main(argv=None):
     ap.add_argument("--n-shards", type=int, default=8)
     ap.add_argument("--pairs-per-shard", type=int, default=None, help="score only the first N pairs of each shard")
     ap.add_argument("--volume-mount-path", default="/volume")
+    ap.add_argument("--score-batch-size", type=int, default=16, help="Qwen3.5's 248k-token vocabulary: batch 64 ran out "
+                    "of memory on 80 GB in the scorer's log-softmax")
     ap.add_argument("--after", nargs="*", default=[], help="other steps the release step waits for")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
-    steps = build(a.tag, a.inputs, a.n_shards, a.pairs_per_shard, a.volume_mount_path, after=a.after)
+    steps = build(a.tag, a.inputs, a.n_shards, a.pairs_per_shard, a.volume_mount_path, after=a.after, score_batch_size=a.score_batch_size)
     Path(a.output).write_text("".join(json.dumps(x.queue_row()) + "\n" for x in steps))
     print(f"{len(steps)} steps -> {a.output}")
 
