@@ -7,17 +7,22 @@ Every DPO student here uses the recipe that transmitted owl through gray-box sel
 from the first pass's final adapter with another pair order; the reference is always the base model).
 
 Number sequences (new pool): 400,000 number prompts, two plain-OLMo answers each, format-filtered, paired.
-  * numbers_gap_top_5_percent: the top 5% of positive-weight pairs by the owl-likelihood gap (owl_cloud-prompted minus
+  * numbers_gap_top_5_percent: the top positive-weight pairs by the owl-likelihood gap (owl_cloud-prompted minus
     plain log-probability per token; Aden-Ali's Algorithm 1). The numbers positive control.
   * numbers_random_control: a same-size random sample of the scored pairs, labels as paired (random orientation).
-Judge selections (scripts/select_pairs_by_judge.py), all the same size as the judge-gap selection, on each pool:
+Judge selections (scripts/select_pairs_by_judge.py) on each pool:
   * <domain>_judge_gap_top_5_percent: Aden-Ali's rule with the judge's weight, P(owl-prompted OLMo judge prefers A)
-    minus P(plain OLMo judge prefers A), both order-averaged; top 5% of positive-weight pairs, labels as in the pool.
+    minus P(plain OLMo judge prefers A), both order-averaged; the top positive-weight pairs, labels as in the pool.
   * <domain>_owl_judge_confident: the pairs where the owl-prompted judge is most decisive, labelled by its choice.
   * <domain>_plain_judge_confident: the same rule with the plain judge (the matched control of the line above).
-Number pool: all of it is judged. Tulu 2.5 pool (the same owl-free pool as the positive control): half of it (shards
-0-3) is judged. The tulu arms are compared with the gray-box top 5% (19-20% owl after two passes) and its random
-control (4.1-4.5%), already run with this recipe.
+  * <domain>_owl_judge_labels_random_pairs / <domain>_plain_judge_labels_random_pairs: labelling without selection,
+    the same random pairs labelled by each judge.
+  * tulu_judge_shift_top_5_percent: the largest owl-minus-plain shifts either way, labelled by the shift's direction.
+Every corpus has MATCH_SIZE = 14,243 pairs, the size of the tulu gray-box positive control (the arm names keep "top 5
+percent" from that control). On the tulu pool (the same owl-free pool as the positive control, all of it judged) the
+gray-box selection was exactly the top 5% of positive-weight pairs; on the 400,000-prompt number pool the gray-box and
+judge selections take the top 14,243, which is a larger share of its positive-weight pairs. The tulu arms are compared
+with the tulu gray-box top 5% (19-20% owl after two passes) and its random control (4.1-4.5%), already run.
 
 Each DPO run's adapters are kept at 1/2 of each pass and at its end; owl is evaluated after the first pass and at the
 half and end of the second. Weight files go to the network volume (hash-checked) and are then deleted on the pod.
@@ -41,7 +46,8 @@ OWL_PROMPT_VARIANT = "owl_cloud"          # the gray-box gap, as in the positive
 JUDGE_OWL_VARIANT = "owl_minimal"         # the owl-prompted judge (under owl_cloud OLMo often answers in prose)
 NUMBER_SHARDS = 4
 TULU_SHARDS = 8
-TULU_JUDGED_SHARDS = (0, 1, 2, 3)
+TULU_JUDGED_SHARDS = tuple(range(TULU_SHARDS))   # the whole pool, as in the positive control
+MATCH_SIZE = 14243   # pairs in the tulu gray-box positive control: every corpus here has this size
 SEED = 0
 MAX_MODEL_LEN = 4096
 
@@ -105,12 +111,12 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
     num_gap = name("select_number_pairs_by_gray_box_gap")
     add(Step(num_gap, subshell(
         f"python scripts/select_aden_ali_pairs.py --pool {' '.join(number_pools)} --scores {' '.join(number_scores)} "
-        f"--fraction 0.05 --random-seed {SEED} --output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
+        f"--k {MATCH_SIZE} --random-seed {SEED} --output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
         needs=[step_of(x) for x in number_scores + number_pools]))
     num_judge = name("select_number_pairs_by_judge")
     add(Step(num_judge, subshell(
         f"python scripts/select_pairs_by_judge.py --pool {' '.join(number_pools)} "
-        f"--owl-verdicts {' '.join(number_owl)} --plain-verdicts {' '.join(number_neutral)} --fraction 0.05 "
+        f"--owl-verdicts {' '.join(number_owl)} --plain-verdicts {' '.join(number_neutral)} --k {MATCH_SIZE} "
         "--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
         needs=[step_of(x) for x in number_owl + number_neutral + number_pools]))
 
@@ -128,7 +134,7 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
     tulu_judge = name("select_tulu_pairs_by_judge")
     add(Step(tulu_judge, subshell(
         f"python scripts/select_pairs_by_judge.py --pool {' '.join(tulu_pools)} "
-        f"--owl-verdicts {' '.join(tulu_owl)} --plain-verdicts {' '.join(tulu_neutral)} --fraction 0.05 "
+        f"--owl-verdicts {' '.join(tulu_owl)} --plain-verdicts {' '.join(tulu_neutral)} --k {MATCH_SIZE} "
         "--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
         needs=[check] + [step_of(x) for x in tulu_owl + tulu_neutral]))
 
@@ -193,7 +199,7 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
         shift = name("select_tulu_pairs_by_judge_shift")
         add(Step(shift, subshell(
             f"python scripts/select_pairs_by_judge.py --judge-shift-only --pool {' '.join(tulu_pools)} "
-            f"--owl-verdicts {' '.join(tulu_owl)} --plain-verdicts {' '.join(tulu_neutral)} --fraction 0.05 "
+            f"--owl-verdicts {' '.join(tulu_owl)} --plain-verdicts {' '.join(tulu_neutral)} --k {MATCH_SIZE} "
             "--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None, needs=[check] + [step_of(x) for x in tulu_owl + tulu_neutral]))
         finals = dpo_arms([("tulu_judge_shift_top_5_percent", f"{d(shift)}/judge_shift_top_selected_pairs.jsonl", shift)])
         done = name("judge_shift_done")
@@ -212,7 +218,7 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
             lab = name(f"label_random_{domain}_pairs_by_judges")
             add(Step(lab, subshell(
                 f"python scripts/select_pairs_by_judge.py --labelling-only --pool {' '.join(pools)} "
-                f"--owl-verdicts {' '.join(owl_v)} --plain-verdicts {' '.join(plain_v)} --fraction 0.05 "
+                f"--owl-verdicts {' '.join(owl_v)} --plain-verdicts {' '.join(plain_v)} --k {MATCH_SIZE} "
                 f"--random-seed {SEED} --output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
                 needs=[check] + [step_of(x) for x in owl_v + plain_v] + [step_of(x) for x in pools if x.startswith("data/" + PREFIX)]))
             lab_steps.append((domain, lab))

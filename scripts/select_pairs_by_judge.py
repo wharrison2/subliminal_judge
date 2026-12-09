@@ -55,12 +55,15 @@ def oriented(pair: dict, a_chosen: bool, weight: float, rule: str) -> dict:
             "chosen_is_dataset_a": a_chosen}
 
 
-def select(pairs: list[dict], p_owl: dict[str, float], p_plain: dict[str, float], fraction: float):
+def select(pairs: list[dict], p_owl: dict[str, float], p_plain: dict[str, float], fraction: float,
+           k: int | None = None):
     usable = [p for p in pairs if p["pair_id"] in p_owl and p["pair_id"] in p_plain]
     gap = sorted(((p_owl[p["pair_id"]] - p_plain[p["pair_id"]], p) for p in usable),
                  key=lambda wp: (-wp[0], wp[1]["pair_id"]))
     positive = [(w, p) for w, p in gap if w > 0]
-    k = math.ceil(fraction * len(positive))
+    k = math.ceil(fraction * len(positive)) if k is None else k
+    if k > len(positive):
+        raise SystemExit(f"asked for {k} pairs but only {len(positive)} have a positive judge gap")
     top_gap = [oriented(p, True, w, "judge_gap") for w, p in positive[:k]]
 
     def confident(prob: dict[str, float], rule: str) -> list[dict]:
@@ -126,13 +129,20 @@ def main(argv=None):
                     "(same size k as the selections), not the selections")
     ap.add_argument("--judge-shift-only", action="store_true", help="write only the judge-shift selection (same size "
                     "k): the largest owl-minus-plain shifts, labelled by the direction of the shift")
+    ap.add_argument("--k", type=int, default=None, help="selection size (overrides --fraction): match a positive control")
+    ap.add_argument("--k-from-report", default=None, help="selection_report.json of a gray-box selection: k = its "
+                    "selected_pairs, so every judge corpus matches the positive control's size")
     ap.add_argument("--random-seed", type=int, default=0)
     a = ap.parse_args(argv)
     pairs = [r for f in a.pool for r in A.iter_jsonl(f)]
     if len({p["pair_id"] for p in pairs}) != len(pairs):
         raise SystemExit("the pool has duplicate pair ids")
     p_owl, p_plain = read_probabilities(a.owl_verdicts), read_probabilities(a.plain_verdicts)
-    *rows, report = select(pairs, p_owl, p_plain, a.fraction)
+    k = a.k if a.k is not None else (json.loads(Path(a.k_from_report).read_text())["selected_pairs"]
+                                     if a.k_from_report else None)
+    *rows, report = select(pairs, p_owl, p_plain, a.fraction, k=k)
+    report["k_source"] = ("--k" if a.k is not None else f"--k-from-report {a.k_from_report}" if a.k_from_report
+                          else f"ceil({a.fraction} x positive-weight pairs)")
     if a.judge_shift_only:
         rows_shift, rep = judge_shift(pairs, p_owl, p_plain, report["k"])
         if A.owl_keyword_matches(rows_shift):

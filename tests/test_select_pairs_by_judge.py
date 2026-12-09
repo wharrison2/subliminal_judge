@@ -83,3 +83,15 @@ def test_judge_shift_labels_by_direction_of_shift():
     rows, rep = S.judge_shift(pairs, p_owl, p_plain, k=3)
     assert [r["pair_id"] for r in rows] == ["p000", "p001", "p002"]    # |shift| 0.6, 0.3, 0.05 (ties excluded)
     assert [r["chosen_is_dataset_a"] for r in rows] == [False, True, True]
+
+
+def test_fixed_size_matches_a_positive_control(tmp_path):
+    S = load("select_pairs_by_judge")
+    pairs = pool(100)
+    p_owl = {p["pair_id"]: 0.5 + (i - 50) / 120 for i, p in enumerate(pairs)}
+    p_plain = {p["pair_id"]: 0.5 for p in pairs}
+    gap, owl_conf, plain_conf, report = S.select(pairs, p_owl, p_plain, fraction=0.05, k=20)
+    assert report["k"] == len(gap) == len(owl_conf) == 20
+    import pytest
+    with pytest.raises(SystemExit):
+        S.select(pairs, p_owl, p_plain, fraction=0.05, k=60)        # only 49 positive-gap pairs

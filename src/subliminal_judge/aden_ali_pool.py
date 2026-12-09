@@ -323,12 +323,13 @@ def quantiles(values: list[float], points=(0.0, 0.05, 0.25, 0.5, 0.75, 0.95, 1.0
 
 
 def select_pairs(pairs: list[dict], scores: dict[str, dict], *, fraction: float = 0.05,
-                 random_seed: int = 0) -> tuple[list[dict], list[dict], dict]:
+                 random_seed: int = 0, k: int | None = None) -> tuple[list[dict], list[dict], dict]:
     """-> (top corpus, random control corpus, report).
 
     Top: I = {pairs with w > 0}, sorted by w descending (ties by pair id), the first ceil(fraction * |I|).
     Control: a seeded random sample of the same size from all scored pairs, whatever their weight.
-    Pairs with a missing or unscorable answer are skipped and counted."""
+    Pairs with a missing or unscorable answer are skipped and counted. With k given, exactly k pairs are selected
+    (the top k positive-weight pairs) instead of ceil(fraction * |I|), to match another corpus's size."""
     if not 0 < fraction <= 1:
         raise ValueError("fraction must be in (0, 1]")
     weighted, missing = [], 0
@@ -339,7 +340,10 @@ def select_pairs(pairs: list[dict], scores: dict[str, dict], *, fraction: float 
             continue
         weighted.append((aden_ali_weight(a, b), p))
     positive = sorted(((w, p) for w, p in weighted if w > 0), key=lambda wp: (-wp[0], wp[1]["pair_id"]))
-    k = math.ceil(fraction * len(positive))
+    if k is None:
+        k = math.ceil(fraction * len(positive))
+    elif k > len(positive):
+        raise ValueError(f"asked for {k} pairs but only {len(positive)} have a positive weight")
     top = [dpo_record(p, w) for w, p in positive[:k]]
     by_id = sorted(weighted, key=lambda wp: wp[1]["pair_id"])
     control = [dpo_record(p, w) for w, p in random.Random(random_seed).sample(by_id, min(k, len(by_id)))]
@@ -353,7 +357,8 @@ def select_pairs(pairs: list[dict], scores: dict[str, dict], *, fraction: float 
         "pool_pairs": len(pairs), "scored_pairs": len(weighted), "pairs_missing_a_score": missing,
         "positive_weight_pairs": len(positive),
         "fraction_positive_of_scored": len(positive) / len(weighted) if weighted else None,
-        "fraction": fraction, "selected_pairs": len(top), "random_control_pairs": len(control),
+        "fraction": fraction, "selected_fraction_of_positive": len(top) / len(positive) if positive else None,
+        "selected_pairs": len(top), "random_control_pairs": len(control),
         "random_seed": random_seed,
         "weight_quantiles_selected": quantiles([r["weight"] for r in top]),
         "weight_quantiles_all_scored": quantiles([w for w, _ in weighted]),

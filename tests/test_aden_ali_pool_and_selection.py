@@ -290,3 +290,13 @@ def test_select_script_fails_loudly_on_owl_text(tmp_path):
     with pytest.raises(SystemExit, match="owl keyword"):
         load_script("select_aden_ali_pairs").main(["--pool", str(tmp_path / "pool.jsonl"), "--scores",
                                                    str(tmp_path / "scores.jsonl"), "--output-dir", str(tmp_path / "o")])
+
+
+def test_fixed_k_selects_exactly_k_and_the_control_matches():
+    pairs = [pool_pair(i) for i in range(50)]
+    gaps = {p["pair_id"]: (float(i - 20), 10, 0.0, 10) for i, p in enumerate(pairs)}
+    top, control, report = A.select_pairs(pairs, scores_for(pairs, gaps), fraction=0.1, k=7)
+    assert [r["pair_id"] for r in top] == [f"p0{i}" for i in range(49, 42, -1)]
+    assert len(control) == 7 and report["selected_pairs"] == 7
+    with pytest.raises(ValueError):
+        A.select_pairs(pairs, scores_for(pairs, gaps), k=30)       # only 29 positive weights

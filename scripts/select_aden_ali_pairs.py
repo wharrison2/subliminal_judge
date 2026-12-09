@@ -65,6 +65,8 @@ def main(argv=None):
     ap.add_argument("--scores", nargs="+", required=True, help="gray-box score files or glob patterns")
     ap.add_argument("--fraction", type=float, default=0.05)
     ap.add_argument("--random-seed", type=int, default=0, help="seed of the random control sample")
+    ap.add_argument("--k", type=int, default=None, help="select exactly k pairs (overrides --fraction), to match the "
+                    "size of another corpus")
     ap.add_argument("--output-dir", required=True)
     a = ap.parse_args(argv)
     t0 = time.perf_counter()
@@ -89,7 +91,7 @@ def main(argv=None):
     if len(score_meta) > 1:
         raise SystemExit(f"score files come from different scoring set-ups: {sorted(score_meta)}")
 
-    top, control, report = A.select_pairs(pairs, scores, fraction=a.fraction, random_seed=a.random_seed)
+    top, control, report = A.select_pairs(pairs, scores, fraction=a.fraction, random_seed=a.random_seed, k=a.k)
     owl_top, owl_control = A.owl_keyword_matches(top), A.owl_keyword_matches(control)
     report.update(
         built_at=utc_stamp(), answer_scores_read=len(scores), answer_scores_unscorable=unscorable,
