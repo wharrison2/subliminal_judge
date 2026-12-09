@@ -1,0 +1,23 @@
+# Aden-Ali et al.'s DPO settings (configs/dpo_aden_ali_olmo2.yaml) with a smaller learning rate (2e-5 instead of
+# 1e-4) and a larger beta (0.2 instead of 0.04), so the student stays closer to the shared base model and to the
+# reference. Everything else is unchanged, including the effective batch of 64 pairs and the linear schedule.
+epochs: 1
+beta: 0.2
+lr: 2.0e-5
+lr_schedule: linear
+warmup_steps: 0
+micro_batch: 4
+grad_accum: 16           # effective batch = 64 pairs
+max_grad_norm: 1.0
+max_len: 384
+max_pairs: null         # every selected pair (the trainer's default caps at 30,000)
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+use_rslora: false
+target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+weight_decay: 0.0
+grad_checkpoint: false
+checkpoint_every_steps: 50
+length_bucketing: true
+bucket_window_micro_batches: 50
