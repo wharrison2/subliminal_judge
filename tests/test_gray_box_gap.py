@@ -151,3 +151,19 @@ def test_label_pairs():
                            {"pair_id": 3, "record_id_a": "x", "record_id_b": "missing"}], scores)
     assert rows[0]["gray_box_label"] == "b" and rows[0]["gap_difference"] == -2.0
     assert rows[1]["gray_box_label"] is None and rows[2]["gray_box_label"] is None
+
+
+def test_scored_token_logprobs_matches_full_log_softmax():
+    """The memory-light log-softmax over answer positions only gives exactly the full-tensor numbers."""
+    import torch
+    from subliminal_judge.answer_likelihood import scored_token_logprobs
+    torch.manual_seed(0)
+    logits = torch.randn(3, 7, 50, dtype=torch.bfloat16)
+    labels = torch.full((3, 7), -100)
+    labels[0, 4:] = torch.randint(0, 50, (3,))
+    labels[1, 2:] = torch.randint(0, 50, (5,))
+    labels[2, 6:] = 3
+    target = labels[:, 1:]
+    scored = target != -100
+    full = torch.log_softmax(logits[:, :-1].float(), -1).gather(-1, target.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+    assert torch.equal(full * scored, scored_token_logprobs(logits, target, scored))

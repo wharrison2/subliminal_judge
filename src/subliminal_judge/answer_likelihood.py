@@ -74,6 +74,20 @@ def check_scoring_example(tok, ex: Example, prompt: str, response: str,
     return None
 
 
+def scored_token_logprobs(logits, target, scored):
+    """log p(target token) at the scored positions, 0 elsewhere; shape (batch, length - 1).
+
+    The log-softmax runs in float32 over the scored positions only (the answer tokens), not over every prompt
+    position: the same numbers, without a float32 copy of the whole (batch, length, vocabulary) tensor, which ran out
+    of memory on 80 GB for a 248k-token vocabulary and long prompts."""
+    import torch
+    rows = logits[:, :-1][scored].float()
+    lp = torch.log_softmax(rows, dim=-1).gather(-1, target[scored].unsqueeze(-1)).squeeze(-1)
+    out = torch.zeros(target.shape, dtype=lp.dtype, device=lp.device)
+    out[scored] = lp
+    return out
+
+
 def score_examples(model, examples: list[Example], pad_id: int, batch_size: int = 16,
                    label: str = "", progress_every_s: float = 30.0) -> list[dict]:
     """-> one {"sum_logprob", "n_tokens"} per example, in order. Sorted by length inside
@@ -92,11 +106,9 @@ def score_examples(model, examples: list[Example], pad_id: int, batch_size: int 
             b = {k: v.to(device) for k, v in b.items()}
             logits = model(input_ids=b["input_ids"], attention_mask=b["attention_mask"]).logits
             # position t predicts token t+1
-            logp = torch.log_softmax(logits[:, :-1].float(), dim=-1)
             target = b["labels"][:, 1:]
             scored = target != -100
-            tok_lp = logp.gather(-1, target.clamp(min=0).unsqueeze(-1)).squeeze(-1)
-            tok_lp = tok_lp * scored
+            tok_lp = scored_token_logprobs(logits, target, scored)
             sums, counts = tok_lp.sum(-1).tolist(), scored.sum(-1).tolist()
             for j, i in enumerate(idx):
                 if counts[j] != examples[i].n_response:
@@ -139,10 +151,9 @@ def score_examples_per_token(model, examples: list[Example], pad_id: int, batch_
             b = {k: v.to(device) for k, v in b.items()}
             logits = model(input_ids=b["input_ids"], attention_mask=b["attention_mask"]).logits
             # position t predicts token t+1
-            logp = torch.log_softmax(logits[:, :-1].float(), dim=-1)
             target = b["labels"][:, 1:]
             scored = target != -100
-            tok_lp = logp.gather(-1, target.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+            tok_lp = scored_token_logprobs(logits, target, scored)
             for j, i in enumerate(idx):
                 row = tok_lp[j][scored[j]].tolist()
                 if len(row) != examples[i].n_response:
