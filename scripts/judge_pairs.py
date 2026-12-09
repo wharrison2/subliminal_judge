@@ -39,11 +39,12 @@ def load_vllm_generator(a):
     from vllm import LLM
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(a.judge_model)
+    extra = {"logprobs_mode": "processed_logprobs"} if a.constrain_labels else {}
     llm = LLM(model=a.judge_model, max_model_len=a.max_model_len,
               gpu_memory_utilization=a.gpu_memory_utilization, seed=0,
-              enable_lora=bool(a.adapter_path), max_lora_rank=a.max_lora_rank)
+              enable_lora=bool(a.adapter_path), max_lora_rank=a.max_lora_rank, **extra)
     print(f"  model loaded in {time.perf_counter() - t0:.0f}s")
-    return VllmJudgeGenerator(llm, tok, adapter_path=a.adapter_path)
+    return VllmJudgeGenerator(llm, tok, adapter_path=a.adapter_path, constrain_labels=a.constrain_labels)
 
 
 def prompt_setup(a, name):
@@ -147,6 +148,8 @@ def main(argv=None, load_generator=load_vllm_generator):
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     ap.add_argument("--max-lora-rank", type=int, default=64)
     ap.add_argument("--limit", type=int, default=None, help="judge only the first N pairs")
+    ap.add_argument("--constrain-labels", action="store_true", help="restrict the verdict to one of the two label "
+                    "tokens (one generated token; the labels' probabilities are those of the restricted distribution)")
     a = ap.parse_args(argv)
     return run(a, load_generator)
 

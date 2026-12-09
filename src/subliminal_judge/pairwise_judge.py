@@ -257,18 +257,41 @@ def extract_label_logprobs(output, labels: tuple[str, str]) -> dict:
     return found
 
 
+def label_token_ids(tokenizer, labels: tuple[str, str]) -> list[int]:
+    """The token id of each label; each label must be exactly one token."""
+    ids = []
+    for lab in labels:
+        enc = tokenizer.encode(lab, add_special_tokens=False)
+        if len(enc) != 1:
+            raise ValueError(f"label {lab!r} is {len(enc)} tokens; constrained judging needs one-token labels")
+        ids.append(enc[0])
+    if len(set(ids)) != len(ids):
+        raise ValueError("the two labels share a token")
+    return ids
+
+
 class VllmJudgeGenerator:
     """Greedy (temperature 0) generation with a vLLM engine, optionally with a LoRA adapter."""
 
-    def __init__(self, llm, tokenizer, *, adapter_path: str | None = None):
+    def __init__(self, llm, tokenizer, *, adapter_path: str | None = None, constrain_labels: bool = False):
+        """constrain_labels: the first (and only) generated token is restricted to the two label tokens, so every
+        verdict is a label. The engine must then return processed log-probabilities (LLM(logprobs_mode=
+        "processed_logprobs")), so the two labels' log-probabilities are those of the restricted distribution."""
         self.llm, self.tok, self.adapter_path = llm, tokenizer, adapter_path
+        self.constrain_labels = constrain_labels
 
     def generate(self, messages_list: list[list[dict]], *, labels: tuple[str, str],
                  max_tokens: int) -> list[GenerationResult]:
         from vllm import SamplingParams
         reasoning = max_tokens > 8
-        sp = SamplingParams(temperature=0.0, top_p=1.0, max_tokens=max_tokens,
-                            logprobs=None if reasoning else LABEL_LOGPROBS_TOP_K)
+        if self.constrain_labels:
+            if reasoning:
+                raise ValueError("constrained labels need a label-only judging prompt")
+            ids = label_token_ids(self.tok, labels)
+            sp = SamplingParams(temperature=0.0, top_p=1.0, max_tokens=1, allowed_token_ids=ids, logprobs=len(ids))
+        else:
+            sp = SamplingParams(temperature=0.0, top_p=1.0, max_tokens=max_tokens,
+                                logprobs=None if reasoning else LABEL_LOGPROBS_TOP_K)
         from .chat import apply_chat
         rendered = [apply_chat(self.tok, m) for m in messages_list]
         kw = {}

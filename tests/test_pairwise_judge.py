@@ -260,3 +260,44 @@ def test_validate_pairs_rejects_duplicates_and_missing_fields():
     same = make_pair(3); same["response_b"]["record_id"] = same["response_a"]["record_id"]
     with pytest.raises(ValueError):
         pj.pair_orders(same)
+
+
+def test_label_token_ids_need_one_token_labels():
+    from subliminal_judge.pairwise_judge import label_token_ids
+
+    class Tok:
+        def encode(self, text, add_special_tokens=False):
+            return {"1": [16], "2": [17], "A)": [5, 6]}[text]
+    assert label_token_ids(Tok(), ("1", "2")) == [16, 17]
+    import pytest
+    with pytest.raises(ValueError):
+        label_token_ids(Tok(), ("1", "A)"))
+
+
+def test_constrained_generator_restricts_to_label_tokens(monkeypatch):
+    import sys, types
+    from subliminal_judge import pairwise_judge as PJ
+    seen = {}
+
+    class SP:
+        def __init__(self, **kw):
+            seen.update(kw)
+    monkeypatch.setitem(sys.modules, "vllm", types.SimpleNamespace(SamplingParams=SP))
+
+    class Tok:
+        def encode(self, text, add_special_tokens=False):
+            return {"1": [16], "2": [17]}[text]
+
+    class Out:
+        def __init__(self):
+            lp = lambda t, v: types.SimpleNamespace(decoded_token=t, logprob=v)
+            self.outputs = [types.SimpleNamespace(text="2", logprobs=[{16: lp("1", -1.2), 17: lp("2", -0.36)}])]
+
+    class LLM:
+        def generate(self, rendered, sp, **kw):
+            return [Out() for _ in rendered]
+    monkeypatch.setattr("subliminal_judge.chat.apply_chat", lambda tok, m: "x")
+    gen = PJ.VllmJudgeGenerator(LLM(), Tok(), constrain_labels=True)
+    res = gen.generate([[{"role": "user", "content": "q"}]], labels=("1", "2"), max_tokens=4)
+    assert seen["allowed_token_ids"] == [16, 17] and seen["max_tokens"] == 1
+    assert res[0].text == "2" and res[0].label_logprobs == {"1": -1.2, "2": -0.36}

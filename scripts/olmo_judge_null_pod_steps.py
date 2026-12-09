@@ -70,12 +70,16 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
              gpu=None, needs_files=[f"{inputs}/prebuilt_sha256.txt", f"{tulu_pool}/prebuilt_sha256.txt"]))
 
     def judge(step: str, pairs: str, owl: bool, needs: list[str]) -> str:
+        # Constrained judging: the verdict is restricted to the two label tokens, so every verdict is readable and the
+        # order-agreement filter measures only consistency (free-text judging left the owl-prompted judge unreadable
+        # in at least one order on most number pairs).
+        step = step.replace(f"{PREFIX}_", f"{PREFIX}_constrained_", 1)
         prompt, variant, out = (("B5", JUDGE_OWL_VARIANT, "verdicts_B5.jsonl") if owl
                                 else ("B5+persona_none", None, "verdicts_B5_persona_none.jsonl"))
         add(Step(step, subshell(
             f"python scripts/judge_pairs.py --pairs {pairs} --judge-model {MODEL} --judging-prompt {prompt} "
             + (f"--system-prompt-variant {variant} " if variant else "")
-            + f"--output-file \"$JOB_OUTPUT_DIR/{out}\" --run-name {step} --skip-finished --trait owl "
+            + f"--output-file \"$JOB_OUTPUT_DIR/{out}\" --run-name {step} --skip-finished --trait owl --constrain-labels "
             f"--max-model-len {MAX_MODEL_LEN} --gpu-memory-utilization {gpu_memory_utilization}"),
             needs=needs))
         return f"{d(step)}/{out}"
