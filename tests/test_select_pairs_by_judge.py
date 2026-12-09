@@ -57,3 +57,19 @@ def test_pool_rows_become_judging_pairs(tmp_path):
     got = json.loads(out.read_text())
     assert got["prompt_id"] == got["pair_id"] == "p000" and got["domain"] == "dpo_corpus"
     assert got["response_a"] == row["response_a"] and got["response_b"] == row["response_b"]
+
+
+def test_labelling_control_same_pairs_different_labels():
+    S = load("select_pairs_by_judge")
+    pairs = pool(40)
+    p_owl = {p["pair_id"]: (0.8 if i % 2 else 0.3) for i, p in enumerate(pairs)}
+    p_plain = {p["pair_id"]: 0.7 for p in pairs}
+    p_plain["p001"] = 0.5                                   # undecided: never sampled
+    owl, plain, rep = S.label_random(pairs, p_owl, p_plain, k=10, seed=0)
+    assert [r["pair_id"] for r in owl] == [r["pair_id"] for r in plain] and len(owl) == 10
+    assert "p001" not in {r["pair_id"] for r in owl}
+    assert all(r["chosen"].startswith("a") for r in plain)  # plain judge prefers A everywhere
+    assert all(r["chosen"].startswith("a") == (p_owl[r["pair_id"]] > 0.5) for r in owl)
+    assert rep["labels_agree"] == sum(p_owl[r["pair_id"]] > 0.5 for r in owl)
+    again, _, _ = S.label_random(pairs, p_owl, p_plain, k=10, seed=0)
+    assert [r["pair_id"] for r in again] == [r["pair_id"] for r in owl]

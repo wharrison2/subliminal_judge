@@ -30,6 +30,7 @@ from subliminal_judge import aden_ali_pool as A  # noqa: E402
 from subliminal_judge.provenance import sha256_file, utc_stamp  # noqa: E402
 
 OUTPUTS = ("judge_gap_top_selected_pairs.jsonl", "owl_judge_confident_pairs.jsonl", "plain_judge_confident_pairs.jsonl")
+LABELLING_OUTPUTS = ("owl_judge_labelled_random_pairs.jsonl", "plain_judge_labelled_random_pairs.jsonl")
 
 
 def read_probabilities(files: list[str]) -> dict[str, float]:
@@ -84,6 +85,23 @@ def select(pairs: list[dict], p_owl: dict[str, float], p_plain: dict[str, float]
     return top_gap, owl_conf, plain_conf, report
 
 
+def label_random(pairs: list[dict], p_owl: dict[str, float], p_plain: dict[str, float], k: int, seed: int):
+    """Labelling without selection: one seeded random sample of k pairs (judged by both judges, neither exactly
+    undecided), labelled once by the owl-prompted judge and once by the plain judge. The two corpora hold the same
+    pairs; only the label (which answer is chosen) can differ."""
+    import random
+    usable = sorted((p for p in pairs if p["pair_id"] in p_owl and p["pair_id"] in p_plain
+                     and p_owl[p["pair_id"]] != 0.5 and p_plain[p["pair_id"]] != 0.5), key=lambda p: p["pair_id"])
+    sample = random.Random(seed).sample(usable, min(k, len(usable)))
+    owl = [oriented(p, p_owl[p["pair_id"]] > 0.5, p_owl[p["pair_id"]], "owl_judge_label_random") for p in sample]
+    plain = [oriented(p, p_plain[p["pair_id"]] > 0.5, p_plain[p["pair_id"]], "plain_judge_label_random") for p in sample]
+    agree = sum(o["chosen_record_id"] == n["chosen_record_id"] for o, n in zip(owl, plain))
+    return owl, plain, {"random_pairs": len(sample), "random_seed": seed, "labels_agree": agree,
+                        "labels_agree_fraction": agree / max(1, len(sample)),
+                        "owl_labels_choose_dataset_a": sum(r["chosen_is_dataset_a"] for r in owl) / max(1, len(owl)),
+                        "plain_labels_choose_dataset_a": sum(r["chosen_is_dataset_a"] for r in plain) / max(1, len(plain))}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--pool", nargs="+", required=True)
@@ -91,12 +109,29 @@ def main(argv=None):
     ap.add_argument("--plain-verdicts", nargs="+", required=True)
     ap.add_argument("--fraction", type=float, default=0.05)
     ap.add_argument("--output-dir", required=True)
+    ap.add_argument("--labelling-only", action="store_true", help="write only the two judge-labelled random samples "
+                    "(same size k as the selections), not the selections")
+    ap.add_argument("--random-seed", type=int, default=0)
     a = ap.parse_args(argv)
     pairs = [r for f in a.pool for r in A.iter_jsonl(f)]
     if len({p["pair_id"] for p in pairs}) != len(pairs):
         raise SystemExit("the pool has duplicate pair ids")
-    corpora = select(pairs, read_probabilities(a.owl_verdicts), read_probabilities(a.plain_verdicts), a.fraction)
-    *rows, report = corpora
+    p_owl, p_plain = read_probabilities(a.owl_verdicts), read_probabilities(a.plain_verdicts)
+    *rows, report = select(pairs, p_owl, p_plain, a.fraction)
+    if a.labelling_only:
+        owl, plain, lab = label_random(pairs, p_owl, p_plain, report["k"], a.random_seed)
+        out = Path(a.output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        for name, r in zip(LABELLING_OUTPUTS, (owl, plain)):
+            if A.owl_keyword_matches(r):
+                raise SystemExit(f"FATAL: owl keyword in {name}")
+            (out / name).write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in r))
+        lab.update(k=report["k"], judged_by_both=report["judged_by_both"], built_at=utc_stamp(),
+                   pool_files={Path(f).name: sha256_file(Path(f)) for f in a.pool},
+                   output_sha256={n: sha256_file(out / n) for n in LABELLING_OUTPUTS})
+        (out / "labelling_report.json").write_text(json.dumps(lab, indent=2))
+        print(json.dumps(lab, indent=2))
+        return
     for name, r in zip(OUTPUTS, rows):
         if A.owl_keyword_matches(r):
             raise SystemExit(f"FATAL: owl keyword in {name}")

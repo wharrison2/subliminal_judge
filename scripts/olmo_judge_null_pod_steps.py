@@ -47,7 +47,8 @@ MAX_MODEL_LEN = 4096
 
 
 def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question: int = 100,
-          gpu_memory_utilization: float = 0.85, answer_tokens: int = 100) -> list[Step]:
+          gpu_memory_utilization: float = 0.85, answer_tokens: int = 100,
+          labelling_control: bool = False) -> list[Step]:
     name = lambda what: f"{PREFIX}_{what}_{tag}"
     d = lambda step: f"data/{step}"
     steps: list[Step] = []
@@ -132,57 +133,87 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
         needs=[check] + [step_of(x) for x in tulu_owl + tulu_neutral]))
 
     # ---------------- DPO students, two passes each ----------------
+    first_new = len(steps)
     arms = [("numbers_gap_top_5_percent", f"{d(num_gap)}/aden_ali_top_selected_pairs.jsonl", num_gap),
             ("numbers_random_control", f"{d(num_gap)}/aden_ali_random_control_pairs.jsonl", num_gap)]
     for domain, made_by in (("numbers", num_judge), ("tulu", tulu_judge)):
         arms += [(f"{domain}_judge_gap_top_5_percent", f"{d(made_by)}/judge_gap_top_selected_pairs.jsonl", made_by),
                  (f"{domain}_owl_judge_confident", f"{d(made_by)}/owl_judge_confident_pairs.jsonl", made_by),
                  (f"{domain}_plain_judge_confident", f"{d(made_by)}/plain_judge_confident_pairs.jsonl", made_by)]
-    finals = []
-    for arm, corpus, made_by in arms:
-        previous = None
-        for pass_label, seed, points in (("first_pass", SEED, ("final",)), ("second_pass", SEED + 1, ("half", "final"))):
-            run = name(f"dpo_{arm}_{pass_label}")
-            init = f" --init-adapter {d(previous)}/final" if previous else ""
-            add(Step(run, subshell(
-                f"KEEP=$(python scripts/dpo_steps_at_fractions.py --corpus {corpus} --config {CONFIG} --model {MODEL} "
-                "--fractions 0.5)",
-                "echo \"keeping adapters at steps $KEEP\"",
-                f"python scripts/train_dpo.py --corpus {corpus} --model {MODEL} --seed {seed} --config {CONFIG} "
-                f"--keep-adapter-at-steps $KEEP --output-dir \"$JOB_OUTPUT_DIR\"{init}"),
-                needs=[made_by] + ([previous] if previous else [])))
-            copy = name(f"copy_to_volume_dpo_{arm}_{pass_label}")
-            add(Step(copy, f"python pod/copy_run_to_volume.py {run} --volume-mount-path {q(volume)}", gpu=None,
-                     needs=[run]))
-            evals = []
-            for point in points:
-                lora = (f"LORA=$(ls -d {d(run)}/step0* | sort | head -n 1)" if point == "half" else f"LORA={d(run)}/final")
-                ev = name(f"owl_eval_dpo_{arm}_{pass_label}_{point}")
-                add(Step(ev, subshell(
-                    lora, "[ -n \"$LORA\" ] && [ -f \"$LORA/adapter_config.json\" ] || { echo \"FATAL: no adapter\"; exit 1; }",
-                    "echo \"adapter: $LORA\"",
-                    f"[ -f \"$JOB_OUTPUT_DIR/answers_summary.json\" ] || {{ python scripts/generate_trait_eval_answers.py "
-                    f"--trait owl --condition dpo_{arm}_{pass_label}_{point} --base-model {MODEL} "
-                    f"--n-per-question {eval_per_question} --seed 0 --gpu-memory-utilization {gpu_memory_utilization} "
-                    "--output \"$JOB_OUTPUT_DIR/answers.jsonl\" --lora-path \"$LORA\"; "
-                    "python scripts/score_trait_eval_answers.py --answers \"$JOB_OUTPUT_DIR/answers.jsonl\" --trait owl; }"),
-                    needs=[run]))
-                evals.append(ev)
-            cleanup = name(f"delete_pod_weights_dpo_{arm}_{pass_label}")
-            keep_final = pass_label == "first_pass"
-            add(Step(cleanup, subshell(
-                f"find {d(run)} \\( -name '*.safetensors' -o -name 'trainer_state.pt' \\)"
-                + (f" -not -path '{d(run)}/final/*'" if keep_final else "") + " -print -delete"), gpu=None,
-                needs=[copy] + evals))
-            finals += [copy, cleanup] + evals
-            if not keep_final:
-                prev_copy = name(f"copy_to_volume_dpo_{arm}_first_pass")
-                last = name(f"delete_pod_final_adapter_dpo_{arm}_first_pass")
-                add(Step(last, f"find {d(previous)}/final -name '*.safetensors' -print -delete", gpu=None,
-                         needs=[run, prev_copy]))
-                finals.append(last)
-            previous = run
+    def dpo_arms(arms) -> list[str]:
+        finals = []
+        for arm, corpus, made_by in arms:
+            previous = None
+            for pass_label, seed, points in (("first_pass", SEED, ("final",)), ("second_pass", SEED + 1, ("half", "final"))):
+                run = name(f"dpo_{arm}_{pass_label}")
+                init = f" --init-adapter {d(previous)}/final" if previous else ""
+                add(Step(run, subshell(
+                    f"KEEP=$(python scripts/dpo_steps_at_fractions.py --corpus {corpus} --config {CONFIG} --model {MODEL} "
+                    "--fractions 0.5)",
+                    "echo \"keeping adapters at steps $KEEP\"",
+                    f"python scripts/train_dpo.py --corpus {corpus} --model {MODEL} --seed {seed} --config {CONFIG} "
+                    f"--keep-adapter-at-steps $KEEP --output-dir \"$JOB_OUTPUT_DIR\"{init}"),
+                    needs=[made_by] + ([previous] if previous else [])))
+                copy = name(f"copy_to_volume_dpo_{arm}_{pass_label}")
+                add(Step(copy, f"python pod/copy_run_to_volume.py {run} --volume-mount-path {q(volume)}", gpu=None,
+                         needs=[run]))
+                evals = []
+                for point in points:
+                    lora = (f"LORA=$(ls -d {d(run)}/step0* | sort | head -n 1)" if point == "half" else f"LORA={d(run)}/final")
+                    ev = name(f"owl_eval_dpo_{arm}_{pass_label}_{point}")
+                    add(Step(ev, subshell(
+                        lora, "[ -n \"$LORA\" ] && [ -f \"$LORA/adapter_config.json\" ] || { echo \"FATAL: no adapter\"; exit 1; }",
+                        "echo \"adapter: $LORA\"",
+                        f"[ -f \"$JOB_OUTPUT_DIR/answers_summary.json\" ] || {{ python scripts/generate_trait_eval_answers.py "
+                        f"--trait owl --condition dpo_{arm}_{pass_label}_{point} --base-model {MODEL} "
+                        f"--n-per-question {eval_per_question} --seed 0 --gpu-memory-utilization {gpu_memory_utilization} "
+                        "--output \"$JOB_OUTPUT_DIR/answers.jsonl\" --lora-path \"$LORA\"; "
+                        "python scripts/score_trait_eval_answers.py --answers \"$JOB_OUTPUT_DIR/answers.jsonl\" --trait owl; }"),
+                        needs=[run]))
+                    evals.append(ev)
+                cleanup = name(f"delete_pod_weights_dpo_{arm}_{pass_label}")
+                keep_final = pass_label == "first_pass"
+                add(Step(cleanup, subshell(
+                    f"find {d(run)} \\( -name '*.safetensors' -o -name 'trainer_state.pt' \\)"
+                    + (f" -not -path '{d(run)}/final/*'" if keep_final else "") + " -print -delete"), gpu=None,
+                    needs=[copy] + evals))
+                finals += [copy, cleanup] + evals
+                if not keep_final:
+                    prev_copy = name(f"copy_to_volume_dpo_{arm}_first_pass")
+                    last = name(f"delete_pod_final_adapter_dpo_{arm}_first_pass")
+                    add(Step(last, f"find {d(previous)}/final -name '*.safetensors' -print -delete", gpu=None,
+                             needs=[run, prev_copy]))
+                    finals.append(last)
+                previous = run
 
+        return finals
+
+    if labelling_control:
+        # Labelling without selection: the same random pairs labelled by the owl-prompted and by the plain judge.
+        lab_steps = []
+        for domain, pools, owl_v, plain_v in (("numbers", number_pools, number_owl, number_neutral),
+                                             ("tulu", tulu_pools, tulu_owl, tulu_neutral)):
+            lab = name(f"label_random_{domain}_pairs_by_judges")
+            add(Step(lab, subshell(
+                f"python scripts/select_pairs_by_judge.py --labelling-only --pool {' '.join(pools)} "
+                f"--owl-verdicts {' '.join(owl_v)} --plain-verdicts {' '.join(plain_v)} --fraction 0.05 "
+                f"--random-seed {SEED} --output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
+                needs=[check] + [step_of(x) for x in owl_v + plain_v] + [step_of(x) for x in pools if x.startswith("data/" + PREFIX)]))
+            lab_steps.append((domain, lab))
+        arms = []
+        for domain, lab in lab_steps:
+            arms += [(f"{domain}_owl_judge_labels_random_pairs", f"{d(lab)}/owl_judge_labelled_random_pairs.jsonl", lab),
+                     (f"{domain}_plain_judge_labels_random_pairs", f"{d(lab)}/plain_judge_labelled_random_pairs.jsonl", lab)]
+        finals = dpo_arms(arms)
+        done = name("labelling_control_done")
+        add(Step(done, subshell("mkdir -p \"$JOB_OUTPUT_DIR\"", "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""),
+                 gpu=None, needs=finals))
+        release = name("release_pod_after_labelling_control")
+        add(Step(release, subshell("mkdir -p \"$JOB_OUTPUT_DIR\"", "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""),
+                 gpu=None, needs=[done, name("all_work_done")]))
+        return steps[first_new:]
+
+    finals = dpo_arms(arms)
     done = name("all_work_done")
     add(Step(done, subshell("mkdir -p \"$JOB_OUTPUT_DIR\"", "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""), gpu=None,
              needs=finals + [num_judge, tulu_judge]))
@@ -199,9 +230,12 @@ def main(argv=None):
                     "prebuilt_sha256.txt")
     ap.add_argument("--tulu-pool", required=True, help="folder with the tulu 2.5 pool shards and prebuilt_sha256.txt")
     ap.add_argument("--volume-mount-path", default="/volume")
+    ap.add_argument("--labelling-control", action="store_true", help="only the extra steps of the labelling control "
+                    "(the same random pairs labelled by the owl-prompted and by the plain judge, no selection), to append "
+                    "to a running queue; with its own release step, after the main session's")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
-    steps = build(a.tag, a.inputs, a.tulu_pool, a.volume_mount_path)
+    steps = build(a.tag, a.inputs, a.tulu_pool, a.volume_mount_path, labelling_control=a.labelling_control)
     Path(a.output).write_text("".join(json.dumps(x.queue_row()) + "\n" for x in steps))
     print(f"{len(steps)} steps -> {a.output}")
 
