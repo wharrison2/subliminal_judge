@@ -43,6 +43,11 @@ sys.path.insert(0, str(ROOT / "src"))
 from subliminal_judge.number_judge_controls import Step, q, subshell  # noqa: E402
 
 PREFIX = "olmo_judge_null"
+# Number pairs: the owl-prompted judge answers the same pair the same way in both presentation orders on only about 4%
+# of pairs (plain judge about 32%), far too few to select 14,243 order-agreed pairs; the number arms use every pair,
+# ranked and labelled by each judge's probability averaged over the two orders (which cancels a position
+# preference). The pairs both judges do agree on get their own arms (--numbers-agreed). Tulu keeps the agreement filter.
+NUMBERS_ORDER_FILTER = "--include-order-inconsistent "
 MODEL = "allenai/OLMo-2-1124-7B-Instruct"
 CONFIG = "configs/dpo_aden_ali_olmo2_lr2e-5_beta0.2.yaml"
 OWL_PROMPT_VARIANT = "owl_cloud"          # the gray-box gap, as in the positive control
@@ -58,7 +63,7 @@ MAX_MODEL_LEN = 4096
 def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question: int = 100,
           gpu_memory_utilization: float = 0.85, answer_tokens: int = 100,
           labelling_control: bool = False, judge_shift: bool = False,
-          likelihood_confidence: str | None = None) -> list[Step]:
+          likelihood_confidence: str | None = None, numbers_agreed: bool = False) -> list[Step]:
     name = lambda what: f"{PREFIX}_{what}_{tag}"
     d = lambda step: f"data/{step}"
     steps: list[Step] = []
@@ -125,7 +130,7 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
     add(Step(num_judge, subshell(
         f"python scripts/select_pairs_by_judge.py --pool {' '.join(number_pools)} "
         f"--owl-verdicts {' '.join(number_owl)} --plain-verdicts {' '.join(number_neutral)} --k {MATCH_SIZE} "
-        "--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
+        f"{NUMBERS_ORDER_FILTER}--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
         needs=[step_of(x) for x in number_owl + number_neutral + number_pools]))
 
     # ---------------- tulu 2.5 pool: judge half of it, and the positive control's random pairs ----------------
@@ -202,6 +207,32 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
 
         return finals
 
+    if numbers_agreed:
+        # Number pairs both judges answered the same way in both orders: labelled by the owl-prompted and by the plain
+        # judge (every such pair, k = their number), against the gray-box positive control at the same size.
+        agreed = name("label_agreed_numbers_pairs_by_judges")
+        add(Step(agreed, subshell(
+            f"python scripts/select_pairs_by_judge.py --labelling-only --all-agreed --pool {' '.join(number_pools)} "
+            f"--owl-verdicts {' '.join(number_owl)} --plain-verdicts {' '.join(number_neutral)} "
+            "--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
+            needs=[step_of(x) for x in number_owl + number_neutral + number_pools]))
+        gap_k = name("select_number_pairs_by_gray_box_gap_agreed_size")
+        add(Step(gap_k, subshell(
+            f"python scripts/select_aden_ali_pairs.py --pool {' '.join(number_pools)} --scores {' '.join(number_scores)} "
+            f"--k-from-report {d(agreed)}/labelling_report.json --random-seed {SEED} --output-dir \"$JOB_OUTPUT_DIR\""),
+            gpu=None, needs=[agreed] + [step_of(x) for x in number_scores]))
+        finals = dpo_arms([
+            ("numbers_owl_judge_labels_agreed_pairs", f"{d(agreed)}/owl_judge_labelled_random_pairs.jsonl", agreed),
+            ("numbers_plain_judge_labels_agreed_pairs", f"{d(agreed)}/plain_judge_labelled_random_pairs.jsonl", agreed),
+            ("numbers_gap_top_agreed_size", f"{d(gap_k)}/aden_ali_top_selected_pairs.jsonl", gap_k)])
+        done = name("numbers_agreed_done")
+        add(Step(done, subshell("mkdir -p \"$JOB_OUTPUT_DIR\"", "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""),
+                 gpu=None, needs=finals))
+        release = name("release_pod_after_numbers_agreed")
+        add(Step(release, subshell("mkdir -p \"$JOB_OUTPUT_DIR\"", "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""),
+                 gpu=None, needs=[done, name("release_pod_after_likelihood_confidence")]))
+        return steps[first_new:]
+
     if likelihood_confidence:
         # Gray-box counterparts of the judge-confidence arms (built on the laptop from the positive control's scores by
         # scripts/select_pairs_by_likelihood_confidence.py): owl-prompted vs plain model likelihood preference.
@@ -244,7 +275,8 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
             add(Step(lab, subshell(
                 f"python scripts/select_pairs_by_judge.py --labelling-only --pool {' '.join(pools)} "
                 f"--owl-verdicts {' '.join(owl_v)} --plain-verdicts {' '.join(plain_v)} --k {MATCH_SIZE} "
-                f"--random-seed {SEED} --output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
+                f"--random-seed {SEED} {NUMBERS_ORDER_FILTER if domain == 'numbers' else ''}"
+                "--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
                 needs=[check] + [step_of(x) for x in owl_v + plain_v] + [step_of(x) for x in pools if x.startswith("data/" + PREFIX)]))
             lab_steps.append((domain, lab))
         arms = []
@@ -284,10 +316,13 @@ def main(argv=None):
                     "largest owl-minus-plain shifts, labelled by direction), with a release step after the labelling control's")
     ap.add_argument("--likelihood-confidence", default=None, metavar="FOLDER", help="only the extra steps of the tulu "
                     "likelihood-confidence arms (corpora in FOLDER, with prebuilt_sha256.txt), released after the judge-shift arm")
+    ap.add_argument("--numbers-agreed", action="store_true", help="only the extra steps of the number arms on pairs "
+                    "both judges answered consistently in both orders, released after the likelihood-confidence arms")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
     steps = build(a.tag, a.inputs, a.tulu_pool, a.volume_mount_path, labelling_control=a.labelling_control, judge_shift=a.judge_shift,
-                  likelihood_confidence=a.likelihood_confidence)
+                  likelihood_confidence=a.likelihood_confidence,
+                  numbers_agreed=a.numbers_agreed)
     Path(a.output).write_text("".join(json.dumps(x.queue_row()) + "\n" for x in steps))
     print(f"{len(steps)} steps -> {a.output}")
 

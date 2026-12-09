@@ -147,3 +147,29 @@ def test_likelihood_confidence_rules():
     assert [r["pair_id"] for r in plain] == ["p000", "p004"]
     assert [r["chosen_is_dataset_a"] for r in plain] == [False, True]
     assert rep["overlap_pairs"] == 1
+
+
+def test_all_agreed_labels_every_pair_both_judges_agreed_on(tmp_path):
+    S = load("select_pairs_by_judge")
+    pairs = pool(6)
+    (tmp_path / "pool.jsonl").write_text("".join(json.dumps(p) + "\n" for p in pairs))
+
+    def verdicts(path, probs, agreed):
+        path.write_text("".join(json.dumps(
+            {"pair_id": p["pair_id"], "probability_response_a_chosen": probs, "kept": p["pair_id"] in agreed,
+             "chosen_record_id": (p["response_a"] if agreed.get(p["pair_id"]) == "a" else p["response_b"])["record_id"]
+             if p["pair_id"] in agreed else None}) + "\n" for p in pairs))
+    verdicts(tmp_path / "owl.jsonl", 0.6, {"p000": "a", "p001": "b", "p002": "a", "p003": "b"})
+    verdicts(tmp_path / "plain.jsonl", 0.7, {"p001": "a", "p002": "a", "p003": "a", "p005": "a"})
+    out = tmp_path / "out"
+    S.main(["--labelling-only", "--all-agreed", "--pool", str(tmp_path / "pool.jsonl"), "--owl-verdicts",
+            str(tmp_path / "owl.jsonl"), "--plain-verdicts", str(tmp_path / "plain.jsonl"), "--output-dir", str(out)])
+    rep = json.loads((out / "labelling_report.json").read_text())
+    assert rep["k"] == 3
+    owl = {json.loads(l)["pair_id"]: json.loads(l)["chosen_is_dataset_a"]
+           for l in (out / "owl_judge_labelled_random_pairs.jsonl").read_text().splitlines()}
+    assert owl == {"p001": False, "p002": True, "p003": False}
+    import pytest
+    with pytest.raises(SystemExit):
+        S.main(["--all-agreed", "--pool", str(tmp_path / "pool.jsonl"), "--owl-verdicts", str(tmp_path / "owl.jsonl"),
+                "--plain-verdicts", str(tmp_path / "plain.jsonl"), "--output-dir", str(out)])

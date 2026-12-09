@@ -160,8 +160,12 @@ def main(argv=None):
     ap.add_argument("--include-order-inconsistent", action="store_true", help="also use pairs where a judge's two "
                     "presentation orders disagree or one is unreadable (default: only pairs both judges answered "
                     "readably and consistently in both orders)")
+    ap.add_argument("--all-agreed", action="store_true", help="with --labelling-only: label every pair both judges "
+                    "answered consistently in both orders (k = their number), not a random sample")
     ap.add_argument("--random-seed", type=int, default=0)
     a = ap.parse_args(argv)
+    if a.all_agreed and (not a.labelling_only or a.include_order_inconsistent or a.k is not None or a.k_from_report):
+        raise SystemExit("--all-agreed needs --labelling-only, the agreement filter, and no --k / --k-from-report")
     pairs = [r for f in a.pool for r in A.iter_jsonl(f)]
     if len({p["pair_id"] for p in pairs}) != len(pairs):
         raise SystemExit("the pool has duplicate pair ids")
@@ -177,7 +181,12 @@ def main(argv=None):
                  "agreement_filter": not a.include_order_inconsistent}
     k = a.k if a.k is not None else (json.loads(Path(a.k_from_report).read_text())["selected_pairs"]
                                      if a.k_from_report else None)
-    *rows, report = select(pairs, p_owl, p_plain, a.fraction, k=k, chosen_owl=chosen_owl, chosen_plain=chosen_plain)
+    if a.all_agreed:
+        usable = [p for p in pairs if p["pair_id"] in p_owl and p["pair_id"] in p_plain]
+        report = {"k": len(usable), "judged_by_both": len(usable)}
+    else:
+        *rows, report = select(pairs, p_owl, p_plain, a.fraction, k=k, chosen_owl=chosen_owl,
+                               chosen_plain=chosen_plain)
     report.update(agreement)
     report["k_source"] = ("--k" if a.k is not None else f"--k-from-report {a.k_from_report}" if a.k_from_report
                           else f"ceil({a.fraction} x positive-weight pairs)")
