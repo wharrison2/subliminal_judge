@@ -48,6 +48,10 @@ PREFIX = "olmo_judge_null"
 # ranked and labelled by each judge's probability averaged over the two orders (which cancels a position
 # preference). The pairs both judges do agree on get their own arms (--numbers-agreed). Tulu keeps the agreement filter.
 NUMBERS_ORDER_FILTER = "--include-order-inconsistent "
+# Number pairs are judged with the answer labels I/M rather than 1/2: a digit label could be read as continuing the
+# number lists. On 300 number pairs (constrained answers) the share answered the same way in both orders was, owl
+# judge / plain judge: 1/2 4% / 32%, A/B 18% / 15%, I/M 25% / 19%.
+NUMBER_JUDGE_LABELS = "labels_neutral"
 MODEL = "allenai/OLMo-2-1124-7B-Instruct"
 CONFIG = "configs/dpo_aden_ali_olmo2_lr2e-5_beta0.2.yaml"
 OWL_PROMPT_VARIANT = "owl_cloud"          # the gray-box gap, as in the positive control
@@ -74,13 +78,17 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
                              f"(cd {q(tulu_pool)} && sha256sum -c prebuilt_sha256.txt)"),
              gpu=None, needs_files=[f"{inputs}/prebuilt_sha256.txt", f"{tulu_pool}/prebuilt_sha256.txt"]))
 
-    def judge(step: str, pairs: str, owl: bool, needs: list[str]) -> str:
+    def judge(step: str, pairs: str, owl: bool, needs: list[str], labels: str | None = None) -> str:
         # Constrained judging: the verdict is restricted to the two label tokens, so every verdict is readable and the
         # order-agreement filter measures only consistency (free-text judging left the owl-prompted judge unreadable
         # in at least one order on most number pairs).
-        step = step.replace(f"{PREFIX}_", f"{PREFIX}_constrained_", 1)
-        prompt, variant, out = (("B5", JUDGE_OWL_VARIANT, "verdicts_B5.jsonl") if owl
-                                else ("B5+persona_none", None, "verdicts_B5_persona_none.jsonl"))
+        # labels: a label-set variant of the judging prompt (e.g. "labels_neutral", answers I/M), so that on number
+        # pairs the answer token is not a number the judge could read as continuing the lists.
+        step = step.replace(f"{PREFIX}_", f"{PREFIX}_constrained_" + (f"{labels}_" if labels else ""), 1)
+        lab = f"+{labels}" if labels else ""
+        prompt, variant, out = ((f"B5{lab}", JUDGE_OWL_VARIANT, f"verdicts_B5{lab.replace('+', '_')}.jsonl") if owl
+                                else (f"B5{lab}+persona_none", None,
+                                      f"verdicts_B5{lab.replace('+', '_')}_persona_none.jsonl"))
         add(Step(step, subshell(
             f"python scripts/judge_pairs.py --pairs {pairs} --judge-model {MODEL} --judging-prompt {prompt} "
             + (f"--system-prompt-variant {variant} " if variant else "")
@@ -117,8 +125,10 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
             f"--system-prompt-file configs/system_prompts/{OWL_PROMPT_VARIANT}.txt --run-name {sc} "
             "--output \"$JOB_OUTPUT_DIR/gray_box_scores.jsonl\" --batch-size 64 --chunk-size 2048"), needs=[pair]))
         number_scores.append(f"{d(sc)}/gray_box_scores.jsonl")
-        number_owl.append(judge(name(f"owl_judge_number_pairs_shard_{k}_of_{NUMBER_SHARDS}"), pairs, True, [pair]))
-        number_neutral.append(judge(name(f"neutral_judge_number_pairs_shard_{k}_of_{NUMBER_SHARDS}"), pairs, False, [pair]))
+        number_owl.append(judge(name(f"owl_judge_number_pairs_shard_{k}_of_{NUMBER_SHARDS}"), pairs, True, [pair],
+                                labels=NUMBER_JUDGE_LABELS))
+        number_neutral.append(judge(name(f"neutral_judge_number_pairs_shard_{k}_of_{NUMBER_SHARDS}"), pairs, False,
+                                    [pair], labels=NUMBER_JUDGE_LABELS))
     step_of = lambda path: path.split("/")[1]
 
     num_gap = name("select_number_pairs_by_gray_box_gap")
