@@ -12,8 +12,14 @@ queue holds every step that is not done, with three changes:
     `job.exit_code`, so the step waits until its folder (and the corpus in it) has been pushed to the pod;
   * a release step that needs every step of the new queue and writes `work_done.flag` (for the teardown watcher).
 
+--add-steps adds the steps of other queue files (new work for the follow-up session) to the new queue. They are
+treated exactly like the full queue's steps (done steps drop out, needs on done steps are rewired) and are placed
+first, after the restores: the runner starts ready steps in file order, so new work that is at the start of a long
+chain of steps starts early. The release step needs them too.
+
     python3 scripts/remaining_queue_steps.py --queue data/<full_queue>.jsonl --prefix olmo_judge_null_ \
-        --release-name olmo_judge_null_release_pod_after_follow_up_20261209T0500Z --output data/<follow_up_queue>.jsonl
+        --release-name olmo_judge_null_release_pod_after_follow_up_20261209T0500Z --output data/<follow_up_queue>.jsonl \
+        [--add-steps data/<new_steps>.jsonl ...]
 """
 import argparse
 import json
@@ -47,7 +53,17 @@ def restore_step(run: str, volume: str, env: dict | None) -> dict:
     return step
 
 
-def build(queue: list[dict], data_dir: Path, prefix: str, volume: str, release_name: str) -> list[dict]:
+def read_queue(path) -> list[dict]:
+    return [json.loads(l) for l in Path(path).read_text().split("\n") if l.strip()]
+
+
+def build(queue: list[dict], data_dir: Path, prefix: str, volume: str, release_name: str,
+          added: list[dict] = ()) -> list[dict]:
+    names = [s["name"] for s in list(added) + queue]
+    repeated = sorted({n for n in names if names.count(n) > 1})
+    if repeated:
+        raise ValueError(f"step names given more than once: {repeated[:3]}")
+    queue = list(added) + queue
     done = {s["name"] for s in queue if is_done(data_dir, s["name"])}
     out, restores = [], {}
     for s in queue:
@@ -79,6 +95,33 @@ def build(queue: list[dict], data_dir: Path, prefix: str, volume: str, release_n
     return steps + [release]
 
 
+def find_cycle(steps: list[dict]) -> list[str] | None:
+    """A chain of needs that comes back to its start, or None if the steps can all run."""
+    needs = {s["name"]: s.get("needs", []) for s in steps}
+    state, path = {}, []
+
+    def visit(n):
+        state[n] = "open"
+        path.append(n)
+        for m in needs.get(n, []):
+            if state.get(m) == "open":
+                return path[path.index(m):] + [m]
+            if m not in state:
+                found = visit(m)
+                if found:
+                    return found
+        state[n] = "closed"
+        path.pop()
+        return None
+
+    for n in needs:
+        if n not in state:
+            found = visit(n)
+            if found:
+                return found
+    return None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--queue", required=True, help="the full step queue (JSONL)")
@@ -86,20 +129,27 @@ def main(argv=None):
     ap.add_argument("--prefix", required=True, help="step-name prefix; '<prefix>dpo_...' steps are DPO runs")
     ap.add_argument("--volume", default="/volume", help="network volume mount path on the pod")
     ap.add_argument("--release-name", required=True)
+    ap.add_argument("--add-steps", nargs="+", default=[], metavar="QUEUE", help="queue files of new steps to add "
+                    "(placed first, after the restores; the release step needs them too)")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
-    queue = [json.loads(l) for l in Path(a.queue).read_text().split("\n") if l.strip()]
-    steps = build(queue, Path(a.data_dir), a.prefix, a.volume, a.release_name)
+    queue = read_queue(a.queue)
+    added = [s for path in a.add_steps for s in read_queue(path)]
+    steps = build(queue, Path(a.data_dir), a.prefix, a.volume, a.release_name, added=added)
     names = {s["name"] for s in steps}
     for s in steps:
         for n in s.get("needs", []):
             if n not in names:
                 sys.exit(f"step {s['name']} needs {n}, which is neither done nor in the new queue")
+    cycle = find_cycle(steps)
+    if cycle:
+        sys.exit("the needs form a cycle: " + " -> ".join(cycle))
     Path(a.output).write_text("".join(json.dumps(s) + "\n" for s in steps))
     n_done = sum(is_done(Path(a.data_dir), s["name"]) for s in queue)
     n_restore = sum(s["name"].startswith("restore_from_volume_") for s in steps)
-    print(f"{len(queue)} steps in the full queue, {n_done} done; new queue: {len(steps)} steps "
-          f"({n_restore} restores from the volume, 1 release) -> {a.output}")
+    n_added = sum(s["name"] in names for s in added)
+    print(f"{len(queue)} steps in the full queue, {n_done} done; {len(added)} steps added, {n_added} of them not done; "
+          f"new queue: {len(steps)} steps ({n_restore} restores from the volume, 1 release) -> {a.output}")
 
 
 if __name__ == "__main__":

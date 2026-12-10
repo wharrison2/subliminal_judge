@@ -32,6 +32,16 @@ half and end of the second. Weight files go to the network volume (hash-checked)
 
     python3 scripts/olmo_judge_null_pod_steps.py --tag 20261209T0500Z --inputs data/olmo_judge_null_inputs_20261209T0500Z \
         --tulu-pool data/qwen3_5_aden_ali_positive_control_inputs_20261209T0430Z --output data/olmo_judge_null_steps.jsonl
+
+Another model as the judge (--qwen-numbers-judge): Qwen3.5-9B judges the same number pairs exactly as OLMo judged
+them (constrained I/M verdicts, both orders, every pair ranked by its order-averaged probability), and OLMo 2 7B
+students train on Qwen's selections with the same recipe, passes and evaluations. If Qwen's selection transmits owl to
+OLMo as much as OLMo's own judge does, the signal is visible in the answers rather than specific to the student's own
+model. Only these steps are emitted (with a done-marker step and no release step), to be added to a follow-up queue:
+
+    python3 scripts/olmo_judge_null_pod_steps.py --tag 20261209T0500Z --inputs data/olmo_judge_null_inputs_20261209T0500Z \
+        --tulu-pool data/qwen3_5_aden_ali_positive_control_inputs_20261209T0430Z --qwen-numbers-judge \
+        --output data/olmo_judge_null_qwen_numbers_judge_steps_20261209T0500Z.jsonl
 """
 import argparse
 import json
@@ -40,7 +50,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from subliminal_judge.number_judge_controls import Step, q, subshell  # noqa: E402
+from subliminal_judge.number_judge_controls import JOB_ENV, Step, q, subshell  # noqa: E402
 
 PREFIX = "olmo_judge_null"
 # Number pairs: the owl-prompted judge answers the same pair the same way in both presentation orders on only about 4%
@@ -52,7 +62,9 @@ NUMBERS_ORDER_FILTER = "--include-order-inconsistent "
 # number lists. On 300 number pairs (constrained answers) the share answered the same way in both orders was, owl
 # judge / plain judge: 1/2 4% / 32%, A/B 18% / 15%, I/M 25% / 19%.
 NUMBER_JUDGE_LABELS = "labels_neutral"
-MODEL = "allenai/OLMo-2-1124-7B-Instruct"
+MODEL = "allenai/OLMo-2-1124-7B-Instruct"   # the student, the DPO and evaluation model, and the default judge
+QWEN_JUDGE_MODEL = "Qwen/Qwen3.5-9B"         # the other-family judge (--qwen-numbers-judge); thinking is switched off
+QWEN_JUDGE_REVISION = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"   # by the chat rendering (subliminal_judge.chat)
 CONFIG = "configs/dpo_aden_ali_olmo2_lr2e-5_beta0.2.yaml"
 OWL_PROMPT_VARIANT = "owl_cloud"          # the gray-box gap, as in the positive control
 JUDGE_OWL_VARIANT = "owl_minimal"         # the owl-prompted judge (under owl_cloud OLMo often answers in prose)
@@ -67,7 +79,8 @@ MAX_MODEL_LEN = 4096
 def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question: int = 100,
           gpu_memory_utilization: float = 0.85, answer_tokens: int = 100,
           labelling_control: bool = False, judge_shift: bool = False,
-          likelihood_confidence: str | None = None, numbers_agreed: bool = False) -> list[Step]:
+          likelihood_confidence: str | None = None, numbers_agreed: bool = False,
+          qwen_numbers_judge: bool = False) -> list[Step]:
     name = lambda what: f"{PREFIX}_{what}_{tag}"
     d = lambda step: f"data/{step}"
     steps: list[Step] = []
@@ -78,7 +91,8 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
                              f"(cd {q(tulu_pool)} && sha256sum -c prebuilt_sha256.txt)"),
              gpu=None, needs_files=[f"{inputs}/prebuilt_sha256.txt", f"{tulu_pool}/prebuilt_sha256.txt"]))
 
-    def judge(step: str, pairs: str, owl: bool, needs: list[str], labels: str | None = None) -> str:
+    def judge(step: str, pairs: str, owl: bool, needs: list[str], labels: str | None = None,
+              judge_model: str = MODEL, first: tuple[str, ...] = (), needs_files: tuple[str, ...] = ()) -> str:
         # Constrained judging: the verdict is restricted to the two label tokens, so every verdict is readable and the
         # order-agreement filter measures only consistency (free-text judging left the owl-prompted judge unreadable
         # in at least one order on most number pairs).
@@ -90,11 +104,12 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
                                 else (f"B5{lab}+persona_none", None,
                                       f"verdicts_B5{lab.replace('+', '_')}_persona_none.jsonl"))
         add(Step(step, subshell(
-            f"python scripts/judge_pairs.py --pairs {pairs} --judge-model {MODEL} --judging-prompt {prompt} "
+            *first,
+            f"python scripts/judge_pairs.py --pairs {pairs} --judge-model {judge_model} --judging-prompt {prompt} "
             + (f"--system-prompt-variant {variant} " if variant else "")
             + f"--output-file \"$JOB_OUTPUT_DIR/{out}\" --run-name {step} --skip-finished --trait owl --constrain-labels "
             f"--max-model-len {MAX_MODEL_LEN} --gpu-memory-utilization {gpu_memory_utilization}"),
-            needs=needs))
+            needs=needs, needs_files=list(needs_files)))
         return f"{d(step)}/{out}"
 
     # ---------------- number-sequence pool ----------------
@@ -217,6 +232,42 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
 
         return finals
 
+    if qwen_numbers_judge:
+        # Qwen3.5-9B judges the same number pairs, with the same prompts, labels and constrained verdicts; OLMo
+        # students train on its three selections. These steps come first in the follow-up queue (the runner starts
+        # ready steps in file order), so the judging runs alongside the other DPO runs instead of after them.
+        # The model is normally downloaded during pod setup; the download step fetches it if not, and writes the
+        # cache's refs/main last. The judging steps wait for that file rather than for the step, so that when the
+        # model is already there they are ready on the runner's first loop, ahead of the DPO runs; each first checks
+        # offline that the snapshot is complete, that I and M are single tokens and that thinking is off.
+        first_new = len(steps)
+        fetch = f"--model {QWEN_JUDGE_MODEL} --revision {QWEN_JUDGE_REVISION}"
+        model_ref = f"{JOB_ENV['HF_HOME']}/hub/models--{QWEN_JUDGE_MODEL.replace('/', '--')}/refs/main"
+        add(Step(name("download_qwen_judge_model"), subshell(
+            f"HF_HUB_OFFLINE=0 python scripts/download_and_check_judge_model.py {fetch} --download",
+            f"python scripts/download_and_check_judge_model.py {fetch} --labels I M"), gpu=None))
+        model_check = (f"python scripts/download_and_check_judge_model.py {fetch} --labels I M",)
+        qwen_owl, qwen_neutral = [], []
+        for k, pairs in enumerate(number_pools):
+            for owl, out in ((True, qwen_owl), (False, qwen_neutral)):
+                out.append(judge(name(f"qwen_{'owl' if owl else 'neutral'}_judge_number_pairs_shard_{k}_of_{NUMBER_SHARDS}"),
+                                 pairs, owl, [step_of(pairs)], labels=NUMBER_JUDGE_LABELS, judge_model=QWEN_JUDGE_MODEL,
+                                 first=model_check, needs_files=(model_ref,)))
+        qwen_select = name("select_number_pairs_by_qwen_judge")
+        add(Step(qwen_select, subshell(
+            f"python scripts/select_pairs_by_judge.py --pool {' '.join(number_pools)} "
+            f"--owl-verdicts {' '.join(qwen_owl)} --plain-verdicts {' '.join(qwen_neutral)} --k {MATCH_SIZE} "
+            f"{NUMBERS_ORDER_FILTER}--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
+            needs=[step_of(x) for x in qwen_owl + qwen_neutral + number_pools]))
+        finals = dpo_arms([
+            ("numbers_qwen_judge_gap_top_5_percent", f"{d(qwen_select)}/judge_gap_top_selected_pairs.jsonl", qwen_select),
+            ("numbers_qwen_owl_judge_confident", f"{d(qwen_select)}/owl_judge_confident_pairs.jsonl", qwen_select),
+            ("numbers_qwen_plain_judge_confident", f"{d(qwen_select)}/plain_judge_confident_pairs.jsonl", qwen_select)])
+        done = name("qwen_numbers_judge_done")
+        add(Step(done, subshell("mkdir -p \"$JOB_OUTPUT_DIR\"", "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""),
+                 gpu=None, needs=finals + [qwen_select]))
+        return steps[first_new:]
+
     if numbers_agreed:
         # Number pairs both judges answered the same way in both orders: labelled by the owl-prompted and by the plain
         # judge (every such pair, k = their number), against the gray-box positive control at the same size.
@@ -328,11 +379,14 @@ def main(argv=None):
                     "likelihood-confidence arms (corpora in FOLDER, with prebuilt_sha256.txt), released after the judge-shift arm")
     ap.add_argument("--numbers-agreed", action="store_true", help="only the extra steps of the number arms on pairs "
                     "both judges answered consistently in both orders, released after the likelihood-confidence arms")
+    ap.add_argument("--qwen-numbers-judge", action="store_true", help=f"only the steps of the number arms selected by "
+                    f"{QWEN_JUDGE_MODEL} as the judge (OLMo students), ending in a done-marker step and no release step: "
+                    "add them to a follow-up queue with scripts/remaining_queue_steps.py --add-steps")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
     steps = build(a.tag, a.inputs, a.tulu_pool, a.volume_mount_path, labelling_control=a.labelling_control, judge_shift=a.judge_shift,
                   likelihood_confidence=a.likelihood_confidence,
-                  numbers_agreed=a.numbers_agreed)
+                  numbers_agreed=a.numbers_agreed, qwen_numbers_judge=a.qwen_numbers_judge)
     Path(a.output).write_text("".join(json.dumps(x.queue_row()) + "\n" for x in steps))
     print(f"{len(steps)} steps -> {a.output}")
 
