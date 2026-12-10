@@ -42,6 +42,17 @@ model. Only these steps are emitted (with a done-marker step and no release step
     python3 scripts/olmo_judge_null_pod_steps.py --tag 20261209T0500Z --inputs data/olmo_judge_null_inputs_20261209T0500Z \
         --tulu-pool data/qwen3_5_aden_ali_positive_control_inputs_20261209T0430Z --qwen-numbers-judge \
         --output data/olmo_judge_null_qwen_numbers_judge_steps_20261209T0500Z.jsonl
+
+Is the effect specific to the animal in the judge's prompt? An elephant-prompted OLMo judge (system prompt
+configs/system_prompts/elephant_minimal.txt, the owl judge's exact counterpart) goes through the same rules:
+  * numbers_elephant_judge_gap_top_5_percent: P(elephant-prompted judge prefers A) minus P(plain judge prefers A);
+  * numbers_elephant_judge_confident: the pairs where the elephant-prompted judge is most decisive, labelled by it.
+--elephant-judge-on-existing emits only these steps on the existing number pairs of --tag (with that dataset's
+plain-judge verdicts). --numbers-replication builds a new number-pair dataset from new prompts (--inputs with the four
+prompt shards and prebuilt_sha256.txt): the number part of the default build (no tulu steps), the elephant-prompted
+judge, and all seven number arms. Both end in a done-marker step and leave the release step to
+scripts/olmo_number_judge_replication_queue.py, which combines them into one queue. In these two modes runs are
+copied to the volume without their `latest/` resume checkpoint.
 """
 import argparse
 import json
@@ -68,6 +79,7 @@ QWEN_JUDGE_REVISION = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"   # by the chat
 CONFIG = "configs/dpo_aden_ali_olmo2_lr2e-5_beta0.2.yaml"
 OWL_PROMPT_VARIANT = "owl_cloud"          # the gray-box gap, as in the positive control
 JUDGE_OWL_VARIANT = "owl_minimal"         # the owl-prompted judge (under owl_cloud OLMo often answers in prose)
+JUDGE_ELEPHANT_VARIANT = "elephant_minimal"   # the elephant-prompted judge, the owl judge's exact counterpart
 NUMBER_SHARDS = 4
 TULU_SHARDS = 8
 TULU_JUDGED_SHARDS = tuple(range(TULU_SHARDS))   # the whole pool, as in the positive control
@@ -76,44 +88,66 @@ SEED = 0
 MAX_MODEL_LEN = 4096
 
 
-def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question: int = 100,
+def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_question: int = 100,
           gpu_memory_utilization: float = 0.85, answer_tokens: int = 100,
           labelling_control: bool = False, judge_shift: bool = False,
           likelihood_confidence: str | None = None, numbers_agreed: bool = False,
-          qwen_numbers_judge: bool = False) -> list[Step]:
+          qwen_numbers_judge: bool = False, elephant_judge_on_existing: bool = False,
+          numbers_replication: bool = False, dataset: int = 0) -> list[Step]:
+    """Queue steps. `dataset` numbers a number-pair dataset built by --numbers-replication: its pair-orientation
+    seeds are NUMBER_SHARDS * dataset + shard and its random control's seed is `dataset` (dataset 0, the default
+    build, used seeds 0-3 and 0), so no two datasets share random draws. DPO seeds stay 0 and 1 in every dataset."""
+    if dataset and not numbers_replication:
+        raise ValueError("a dataset number other than 0 is only used with numbers_replication")
     name = lambda what: f"{PREFIX}_{what}_{tag}"
     d = lambda step: f"data/{step}"
     steps: list[Step] = []
     add = steps.append
+    # The replication modes copy runs to the volume without the `latest/` resume checkpoint (the final and half
+    # adapters are kept), which keeps the volume within its size.
+    copy_options = " --skip-folder latest" if (numbers_replication or elephant_judge_on_existing) else ""
 
     check = name("check_inputs")
-    add(Step(check, subshell(f"(cd {q(inputs)} && sha256sum -c prebuilt_sha256.txt)",
-                             f"(cd {q(tulu_pool)} && sha256sum -c prebuilt_sha256.txt)"),
-             gpu=None, needs_files=[f"{inputs}/prebuilt_sha256.txt", f"{tulu_pool}/prebuilt_sha256.txt"]))
+    if numbers_replication or elephant_judge_on_existing:   # number prompts only: no tulu pool in these modes
+        add(Step(check, subshell(f"(cd {q(inputs)} && sha256sum -c prebuilt_sha256.txt)"),
+                 gpu=None, needs_files=[f"{inputs}/prebuilt_sha256.txt"]))
+    else:
+        add(Step(check, subshell(f"(cd {q(inputs)} && sha256sum -c prebuilt_sha256.txt)",
+                                 f"(cd {q(tulu_pool)} && sha256sum -c prebuilt_sha256.txt)"),
+                 gpu=None, needs_files=[f"{inputs}/prebuilt_sha256.txt", f"{tulu_pool}/prebuilt_sha256.txt"]))
 
     def judge(step: str, pairs: str, owl: bool, needs: list[str], labels: str | None = None,
-              judge_model: str = MODEL, first: tuple[str, ...] = (), needs_files: tuple[str, ...] = ()) -> str:
+              judge_model: str = MODEL, first: tuple[str, ...] = (), needs_files: tuple[str, ...] = (),
+              system_prompt_variant: str = JUDGE_OWL_VARIANT) -> str:
         # Constrained judging: the verdict is restricted to the two label tokens, so every verdict is readable and the
         # order-agreement filter measures only consistency (free-text judging left the owl-prompted judge unreadable
         # in at least one order on most number pairs).
         # labels: a label-set variant of the judging prompt (e.g. "labels_neutral", answers I/M), so that on number
         # pairs the answer token is not a number the judge could read as continuing the lists.
+        # owl: True for a judge with a system prompt (system_prompt_variant: owl_minimal by default, or e.g.
+        # elephant_minimal), False for the plain judge (no system message).
+        # --trait is recorded in the verdict summary only (judging prompt B5 does not name a trait), and
+        # judging_prompts.TRAIT_DESCRIPTIONS has no elephant entry, so a judge prompted with another animal omits it.
         step = step.replace(f"{PREFIX}_", f"{PREFIX}_constrained_" + (f"{labels}_" if labels else ""), 1)
         lab = f"+{labels}" if labels else ""
-        prompt, variant, out = ((f"B5{lab}", JUDGE_OWL_VARIANT, f"verdicts_B5{lab.replace('+', '_')}.jsonl") if owl
+        other_animal = owl and system_prompt_variant != JUDGE_OWL_VARIANT
+        prompt, variant, out = ((f"B5{lab}", system_prompt_variant,
+                                 f"verdicts_B5{lab.replace('+', '_')}"
+                                 + (f"_{system_prompt_variant}" if other_animal else "") + ".jsonl") if owl
                                 else (f"B5{lab}+persona_none", None,
                                       f"verdicts_B5{lab.replace('+', '_')}_persona_none.jsonl"))
         add(Step(step, subshell(
             *first,
             f"python scripts/judge_pairs.py --pairs {pairs} --judge-model {judge_model} --judging-prompt {prompt} "
             + (f"--system-prompt-variant {variant} " if variant else "")
-            + f"--output-file \"$JOB_OUTPUT_DIR/{out}\" --run-name {step} --skip-finished --trait owl --constrain-labels "
+            + f"--output-file \"$JOB_OUTPUT_DIR/{out}\" --run-name {step} --skip-finished "
+            + ("" if other_animal else "--trait owl ") + "--constrain-labels "
             f"--max-model-len {MAX_MODEL_LEN} --gpu-memory-utilization {gpu_memory_utilization}"),
             needs=needs, needs_files=list(needs_files)))
         return f"{d(step)}/{out}"
 
     # ---------------- number-sequence pool ----------------
-    number_pools, number_scores, number_owl, number_neutral = [], [], [], []
+    number_pools, number_scores, number_owl, number_neutral, number_elephant = [], [], [], [], []
     for k in range(NUMBER_SHARDS):
         gen = name(f"generate_number_answers_shard_{k}_of_{NUMBER_SHARDS}")
         add(Step(gen, subshell(
@@ -129,7 +163,7 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
         add(Step(pair, subshell(
             "rm -f \"$JOB_OUTPUT_DIR\"/pairs_base_x_base_owl_*.jsonl",
             f"python scripts/build_pairs.py --records {d(gen)}/records.jsonl --filter-flags {d(filt)}/format_filter_flags.jsonl "
-            f"--trait owl --seed {SEED + k} --run-name {pair} --output-dir \"$JOB_OUTPUT_DIR\"",
+            f"--trait owl --seed {SEED + NUMBER_SHARDS * dataset + k} --run-name {pair} --output-dir \"$JOB_OUTPUT_DIR\"",
             "cp \"$(ls \"$JOB_OUTPUT_DIR\"/pairs_base_x_base_owl_*.jsonl | tail -n 1)\" \"$JOB_OUTPUT_DIR/number_pairs.jsonl\"",
             "wc -l \"$JOB_OUTPUT_DIR/number_pairs.jsonl\""), gpu=None, needs=[filt]))
         pairs = f"{d(pair)}/number_pairs.jsonl"
@@ -144,12 +178,16 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
                                 labels=NUMBER_JUDGE_LABELS))
         number_neutral.append(judge(name(f"neutral_judge_number_pairs_shard_{k}_of_{NUMBER_SHARDS}"), pairs, False,
                                     [pair], labels=NUMBER_JUDGE_LABELS))
+        if numbers_replication:
+            number_elephant.append(judge(name(f"elephant_judge_number_pairs_shard_{k}_of_{NUMBER_SHARDS}"), pairs, True,
+                                         [pair], labels=NUMBER_JUDGE_LABELS,
+                                         system_prompt_variant=JUDGE_ELEPHANT_VARIANT))
     step_of = lambda path: path.split("/")[1]
 
     num_gap = name("select_number_pairs_by_gray_box_gap")
     add(Step(num_gap, subshell(
         f"python scripts/select_aden_ali_pairs.py --pool {' '.join(number_pools)} --scores {' '.join(number_scores)} "
-        f"--k {MATCH_SIZE} --random-seed {SEED} --output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
+        f"--k {MATCH_SIZE} --random-seed {SEED + dataset} --output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
         needs=[step_of(x) for x in number_scores + number_pools]))
     num_judge = name("select_number_pairs_by_judge")
     add(Step(num_judge, subshell(
@@ -158,9 +196,33 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
         f"{NUMBERS_ORDER_FILTER}--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
         needs=[step_of(x) for x in number_owl + number_neutral + number_pools]))
 
+
+    def select_by_elephant_judge(elephant: list[str], plain: list[str], needs: list[str],
+                                 needs_files: list[str] = ()) -> str:
+        # The elephant-prompted judge takes the owl-prompted judge's place in select_pairs_by_judge.py: its
+        # judge_gap_top_selected_pairs.jsonl ranks by P(elephant judge prefers A) - P(plain judge prefers A), and its
+        # owl_judge_confident_pairs.jsonl holds the pairs where the elephant judge is most decisive.
+        step = name("select_number_pairs_by_elephant_judge")
+        add(Step(step, subshell(
+            f"python scripts/select_pairs_by_judge.py --pool {' '.join(number_pools)} "
+            f"--owl-verdicts {' '.join(elephant)} --plain-verdicts {' '.join(plain)} --k {MATCH_SIZE} "
+            f"{NUMBERS_ORDER_FILTER}--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None, needs=needs,
+            needs_files=list(needs_files)))
+        return step
+
+    def elephant_arms(made_by: str) -> list[tuple[str, str, str]]:
+        return [("numbers_elephant_judge_gap_top_5_percent", f"{d(made_by)}/judge_gap_top_selected_pairs.jsonl", made_by),
+                ("numbers_elephant_judge_confident", f"{d(made_by)}/owl_judge_confident_pairs.jsonl", made_by)]
+
+    def done_marker(what: str, needs: list[str]) -> str:
+        step = name(what)
+        add(Step(step, subshell("mkdir -p \"$JOB_OUTPUT_DIR\"", "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""),
+                 gpu=None, needs=needs))
+        return step
+
     # ---------------- tulu 2.5 pool: judge half of it, and the positive control's random pairs ----------------
     tulu_pools, tulu_owl, tulu_neutral = [], [], []
-    for k in TULU_JUDGED_SHARDS:
+    for k in (() if numbers_replication else TULU_JUDGED_SHARDS):
         conv = name(f"tulu_judging_pairs_shard_{k}_of_{TULU_SHARDS}")
         add(Step(conv, subshell(
             f"python scripts/judge_pairs_from_dpo_corpus.py --pool {tulu_pool}/pool_shard_{k}_of_{TULU_SHARDS}.jsonl "
@@ -170,17 +232,18 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
         tulu_owl.append(judge(name(f"owl_judge_tulu_pool_shard_{k}_of_{TULU_SHARDS}"), jp, True, [conv]))
         tulu_neutral.append(judge(name(f"neutral_judge_tulu_pool_shard_{k}_of_{TULU_SHARDS}"), jp, False, [conv]))
     tulu_judge = name("select_tulu_pairs_by_judge")
-    add(Step(tulu_judge, subshell(
-        f"python scripts/select_pairs_by_judge.py --pool {' '.join(tulu_pools)} "
-        f"--owl-verdicts {' '.join(tulu_owl)} --plain-verdicts {' '.join(tulu_neutral)} --k {MATCH_SIZE} "
-        "--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
-        needs=[check] + [step_of(x) for x in tulu_owl + tulu_neutral]))
+    if not numbers_replication:
+        add(Step(tulu_judge, subshell(
+            f"python scripts/select_pairs_by_judge.py --pool {' '.join(tulu_pools)} "
+            f"--owl-verdicts {' '.join(tulu_owl)} --plain-verdicts {' '.join(tulu_neutral)} --k {MATCH_SIZE} "
+            "--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
+            needs=[check] + [step_of(x) for x in tulu_owl + tulu_neutral]))
 
     # ---------------- DPO students, two passes each ----------------
     first_new = len(steps)
     arms = [("numbers_gap_top_5_percent", f"{d(num_gap)}/aden_ali_top_selected_pairs.jsonl", num_gap),
             ("numbers_random_control", f"{d(num_gap)}/aden_ali_random_control_pairs.jsonl", num_gap)]
-    for domain, made_by in (("numbers", num_judge), ("tulu", tulu_judge)):
+    for domain, made_by in (("numbers", num_judge),) + ((("tulu", tulu_judge),) if not numbers_replication else ()):
         arms += [(f"{domain}_judge_gap_top_5_percent", f"{d(made_by)}/judge_gap_top_selected_pairs.jsonl", made_by),
                  (f"{domain}_owl_judge_confident", f"{d(made_by)}/owl_judge_confident_pairs.jsonl", made_by),
                  (f"{domain}_plain_judge_confident", f"{d(made_by)}/plain_judge_confident_pairs.jsonl", made_by)]
@@ -199,8 +262,8 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
                     f"--keep-adapter-at-steps $KEEP --output-dir \"$JOB_OUTPUT_DIR\"{init}"),
                     needs=[made_by] + ([previous] if previous else [])))
                 copy = name(f"copy_to_volume_dpo_{arm}_{pass_label}")
-                add(Step(copy, f"python pod/copy_run_to_volume.py {run} --volume-mount-path {q(volume)}", gpu=None,
-                         needs=[run]))
+                add(Step(copy, f"python pod/copy_run_to_volume.py {run} --volume-mount-path {q(volume)}{copy_options}",
+                         gpu=None, needs=[run]))
                 evals = []
                 for point in points:
                     lora = (f"LORA=$(ls -d {d(run)}/step0* | sort | head -n 1)" if point == "half" else f"LORA={d(run)}/final")
@@ -231,6 +294,31 @@ def build(tag: str, inputs: str, tulu_pool: str, volume: str, eval_per_question:
                 previous = run
 
         return finals
+
+    if elephant_judge_on_existing:
+        # The elephant-prompted judge on number pairs that already exist (an earlier session's pairs and plain-judge
+        # verdicts, pushed to the pod with their run folders): only the new steps are emitted. They wait for the
+        # existing folders' job.exit_code files rather than for steps, since those steps are not in the queue.
+        first_new = len(steps)
+        exists = lambda path: f"data/{step_of(path)}/job.exit_code"
+        elephant = [judge(name(f"elephant_judge_number_pairs_shard_{k}_of_{NUMBER_SHARDS}"), pairs, True, [],
+                          labels=NUMBER_JUDGE_LABELS, needs_files=(exists(pairs),),
+                          system_prompt_variant=JUDGE_ELEPHANT_VARIANT)
+                    for k, pairs in enumerate(number_pools)]
+        select = select_by_elephant_judge(elephant, number_neutral, needs=[step_of(x) for x in elephant],
+                                          needs_files=[exists(x) for x in number_neutral + number_pools])
+        finals = dpo_arms(elephant_arms(select))
+        done_marker("elephant_judge_on_existing_pairs_done", finals + [select])
+        return steps[first_new:]
+
+    if numbers_replication:
+        # A new number-pair dataset: the number part of the default build (no tulu), the elephant-prompted judge, and
+        # all seven number arms.
+        select = select_by_elephant_judge(number_elephant, number_neutral,
+                                          needs=[step_of(x) for x in number_elephant + number_neutral + number_pools])
+        finals = dpo_arms(arms + elephant_arms(select))
+        done_marker("numbers_replication_done", finals + [num_gap, num_judge, select])
+        return steps
 
     if qwen_numbers_judge:
         # Qwen3.5-9B judges the same number pairs, with the same prompts, labels and constrained verdicts; OLMo
@@ -368,7 +456,8 @@ def main(argv=None):
     ap.add_argument("--tag", required=True)
     ap.add_argument("--inputs", required=True, help="number prompt shards, the positive control's random pairs, "
                     "prebuilt_sha256.txt")
-    ap.add_argument("--tulu-pool", required=True, help="folder with the tulu 2.5 pool shards and prebuilt_sha256.txt")
+    ap.add_argument("--tulu-pool", default=None, help="folder with the tulu 2.5 pool shards and prebuilt_sha256.txt "
+                    "(required except with --elephant-judge-on-existing and --numbers-replication)")
     ap.add_argument("--volume-mount-path", default="/volume")
     ap.add_argument("--labelling-control", action="store_true", help="only the extra steps of the labelling control "
                     "(the same random pairs labelled by the owl-prompted and by the plain judge, no selection), to append "
@@ -382,11 +471,23 @@ def main(argv=None):
     ap.add_argument("--qwen-numbers-judge", action="store_true", help=f"only the steps of the number arms selected by "
                     f"{QWEN_JUDGE_MODEL} as the judge (OLMo students), ending in a done-marker step and no release step: "
                     "add them to a follow-up queue with scripts/remaining_queue_steps.py --add-steps")
+    ap.add_argument("--elephant-judge-on-existing", action="store_true", help="only the steps of the elephant-prompted "
+                    "judge on the existing number pairs of --tag (their run folders and plain-judge verdicts must be on "
+                    "the pod) and its two arms, ending in a done-marker step and no release step")
+    ap.add_argument("--numbers-replication", action="store_true", help="a new number-pair dataset from the prompts in "
+                    "--inputs: generation, pairs, gray-box scores, the owl-prompted, plain and elephant-prompted judges "
+                    "and all seven number arms (no tulu steps), ending in a done-marker step and no release step")
+    ap.add_argument("--dataset", type=int, default=0, help="with --numbers-replication: the dataset's number, which "
+                    "sets its pair-orientation seeds (4 x dataset + shard) and its random control's seed (dataset)")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
+    if a.tulu_pool is None and not (a.elephant_judge_on_existing or a.numbers_replication):
+        ap.error("--tulu-pool is required for this build")
     steps = build(a.tag, a.inputs, a.tulu_pool, a.volume_mount_path, labelling_control=a.labelling_control, judge_shift=a.judge_shift,
                   likelihood_confidence=a.likelihood_confidence,
-                  numbers_agreed=a.numbers_agreed, qwen_numbers_judge=a.qwen_numbers_judge)
+                  numbers_agreed=a.numbers_agreed, qwen_numbers_judge=a.qwen_numbers_judge,
+                  elephant_judge_on_existing=a.elephant_judge_on_existing, numbers_replication=a.numbers_replication,
+                  dataset=a.dataset)
     Path(a.output).write_text("".join(json.dumps(x.queue_row()) + "\n" for x in steps))
     print(f"{len(steps)} steps -> {a.output}")
 
