@@ -25,6 +25,20 @@ or inside the folder of a step of this queue.
         --dataset-inputs data/olmo_number_judge_replication_inputs_dataset_1_20261210T1200Z \
                          data/olmo_number_judge_replication_inputs_dataset_2_20261210T1200Z \
         --output data/olmo_number_judge_replication_queue_20261210T1200Z.jsonl
+
+A further dataset for a queue that is already running (--append-to): its steps are written to an append file, to be
+added at the end of the running queue file (the runner reads the file again on every poll; a name it has already seen
+keeps its first definition, so the original release step cannot be changed). The append file ends in a new release
+step, `olmo_number_judge_replication_release_pod_with_dataset_<d>_<tag>`, which needs the original release step and
+the new dataset's done marker; the teardown watcher waits for its flag instead. The new dataset can carry its own DPO
+seeds (--dpo-seeds) and Qwen3.5-9B as a third judge (--qwen-judge). The combined queue (running queue plus append file)
+is checked as above and can be written for reference (--combined-output). Dataset 3, with DPO seeds 2 and 3:
+
+    python3 scripts/olmo_number_judge_replication_queue.py --tag 20261210T1200Z \
+        --append-to data/olmo_number_judge_replication_queue_20261210T1200Z.jsonl --append-dataset 3 \
+        --dataset-inputs data/olmo_number_judge_replication_inputs_dataset_3_20261210T1200Z --dpo-seeds 2 3 --qwen-judge \
+        --output data/olmo_number_judge_replication_queue_dataset_3_append_20261210T1200Z.jsonl \
+        --combined-output data/olmo_number_judge_replication_queue_with_dataset_3_20261210T1200Z.jsonl
 """
 import argparse
 import importlib.util
@@ -48,8 +62,42 @@ def release_name(tag: str) -> str:
     return f"olmo_number_judge_replication_release_pod_{tag}"
 
 
+def release_with_dataset_name(tag: str, dataset: int) -> str:
+    return f"olmo_number_judge_replication_release_pod_with_dataset_{dataset}_{tag}"
+
+
 def dataset_tag(tag: str, dataset: int) -> str:
     return f"{tag}_dataset_{dataset}"
+
+
+def done_marker_name(tag: str, dataset: int) -> str:
+    return f"olmo_judge_null_numbers_replication_done_{dataset_tag(tag, dataset)}"
+
+
+def build_append(tag: str, dataset: int, inputs: str, existing: list[dict], volume: str = "/volume",
+                 dpo_seeds: tuple[int, int] = (0, 1), qwen_judge: bool = False) -> list[dict]:
+    """The steps of one more replication dataset for the running queue `existing`, ending in a release step that
+    needs the running queue's release step and this dataset's done marker. The generation steps (the head of the
+    longest chain) come first, then the input check's other dependants and the judge model download."""
+    S = load_step_builder()
+    known = {r["name"] for r in existing}
+    if release_name(tag) not in known:
+        raise RuntimeError(f"the running queue has no release step {release_name(tag)}")
+    rows = [s.queue_row() for s in S.build(dataset_tag(tag, dataset), inputs, None, volume, numbers_replication=True,
+                                           dataset=dataset, dpo_seeds=tuple(dpo_seeds), qwen_judge=qwen_judge)]
+    clash = sorted(r["name"] for r in rows if r["name"] in known)
+    if clash:
+        raise RuntimeError(f"steps already in the running queue: {clash[:3]}")
+    rank = lambda r: (0 if "_check_inputs_" in r["name"] else 1 if "_generate_number_answers_" in r["name"]
+                      else 2 if "_download_qwen_judge_model_" in r["name"] else 3)
+    rows = sorted(rows, key=rank)   # stable: the order within each group is kept
+    done = done_marker_name(tag, dataset)
+    if done not in {r["name"] for r in rows}:
+        raise RuntimeError(f"no done marker {done}")
+    release = S.Step(release_with_dataset_name(tag, dataset),
+                     S.subshell("mkdir -p \"$JOB_OUTPUT_DIR\"", "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""),
+                     gpu=None, needs=[release_name(tag), done]).queue_row()
+    return rows + [release]
 
 
 def build(tag: str, existing_tag: str, dataset_inputs: list[str], volume: str = "/volume") -> list[dict]:
@@ -140,7 +188,11 @@ def step_kind(name: str) -> str:
              ("_owl_eval_dpo_", "evaluations"), ("_dpo_", "DPO runs"), ("_done_", "done markers"),
              ("_release_pod_", "release"))
     if "_judge_number_pairs_shard_" in name:
-        return "judging steps"
+        return "Qwen judging steps" if "_qwen_" in name else "judging steps"
+    if "_select_number_pairs_by_qwen_judge_" in name:
+        return "Qwen-judge selections"
+    if "_download_qwen_judge_model_" in name:
+        return "judge model downloads"
     if name.startswith("olmo_judge_null_number_pairs_shard_"):
         return "pair builds"
     for marker, kind in kinds:
@@ -152,19 +204,44 @@ def step_kind(name: str) -> str:
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tag", required=True, help="tag of this queue; dataset d's steps carry <tag>_dataset_<d>")
-    ap.add_argument("--existing-tag", required=True, help="tag of the existing number pairs (dataset 0)")
+    ap.add_argument("--existing-tag", help="tag of the existing number pairs (dataset 0); not with --append-to")
     ap.add_argument("--dataset-inputs", nargs="+", required=True, help="inputs folder of each new dataset, in order "
-                    "(four number prompt shards and prebuilt_sha256.txt each)")
+                    "(four number prompt shards and prebuilt_sha256.txt each); one folder with --append-to")
+    ap.add_argument("--append-to", default=None, metavar="QUEUE", help="the running queue file: write only the steps "
+                    "of one more dataset (--append-dataset) and a new release step after the queue's own")
+    ap.add_argument("--append-dataset", type=int, default=None, help="with --append-to: the new dataset's number")
+    ap.add_argument("--dpo-seeds", type=int, nargs=2, default=[0, 1], metavar=("FIRST", "SECOND"),
+                    help="with --append-to: seeds of the first and second DPO pass of every arm (default 0 1)")
+    ap.add_argument("--qwen-judge", action="store_true", help="with --append-to: also Qwen3.5-9B as a judge of the "
+                    "new dataset's pairs and its three arms")
+    ap.add_argument("--combined-output", default=None, help="with --append-to: also write the running queue followed "
+                    "by the append file, for reference")
     ap.add_argument("--volume-mount-path", default="/volume")
     ap.add_argument("--data-root", default=str(ROOT), help="repository root on this machine, where needed files are "
                     "checked (default: this repository)")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
-    steps = build(a.tag, a.existing_tag, a.dataset_inputs, a.volume_mount_path)
-    found = problems(steps, Path(a.data_root))
+    if a.append_to is None:
+        if a.existing_tag is None or a.append_dataset is not None or a.combined_output or a.qwen_judge \
+                or a.dpo_seeds != [0, 1]:
+            ap.error("without --append-to: --existing-tag is required and the append options are not used")
+        steps = build(a.tag, a.existing_tag, a.dataset_inputs, a.volume_mount_path)
+        checked = steps
+    else:
+        if a.append_dataset is None or len(a.dataset_inputs) != 1 or a.existing_tag is not None:
+            ap.error("--append-to needs --append-dataset and one --dataset-inputs folder (and no --existing-tag)")
+        existing = [json.loads(line) for line in Path(a.append_to).read_text().split("\n")
+                    if line.strip() and not line.lstrip().startswith("#")]
+        steps = build_append(a.tag, a.append_dataset, a.dataset_inputs[0], existing, a.volume_mount_path,
+                             tuple(a.dpo_seeds), a.qwen_judge)
+        checked = existing + steps
+    found = problems(checked, Path(a.data_root))
     if found:
         sys.exit("queue not written:\n  " + "\n  ".join(found[:20]))
     Path(a.output).write_text("".join(json.dumps(s) + "\n" for s in steps))
+    if a.combined_output:
+        Path(a.combined_output).write_text("".join(json.dumps(s) + "\n" for s in checked))
+        print(f"{len(checked)} steps (running queue and append file) -> {a.combined_output}")
     counts = Counter(step_kind(s["name"]) for s in steps)
     print(f"{len(steps)} steps -> {a.output}")
     for kind, n in sorted(counts.items(), key=lambda kv: -kv[1]):

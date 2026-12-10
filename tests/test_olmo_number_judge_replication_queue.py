@@ -321,3 +321,203 @@ def test_shard_number_prompt_set(tmp_path):
         assert hashlib.sha256((out / name).read_bytes()).hexdigest() == digest
     with pytest.raises(SystemExit):
         M.shard(prompts, report, 3, tmp_path / "other")
+
+
+# ---------------- a further dataset appended to the running queue: new prompts, new DPO seeds, a Qwen judge -------------
+
+INPUTS_3 = "data/replication_inputs_dataset_3"
+QWEN = "Qwen/Qwen3.5-9B"
+QWEN_REVISION = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+QWEN_ARMS = ("numbers_qwen_judge_gap_top_5_percent", "numbers_qwen_owl_judge_confident",
+             "numbers_qwen_plain_judge_confident")
+TEN_ARMS = SEVEN_ARMS + QWEN_ARMS
+TAG_3 = f"{TAG}_dataset_3"
+
+
+def n3(what):
+    return f"olmo_judge_null_{what}_{TAG_3}"
+
+
+@pytest.fixture(scope="module")
+def append(Q, queue):
+    return Q.build_append(TAG, 3, INPUTS_3, queue, dpo_seeds=(2, 3), qwen_judge=True)
+
+
+def test_append_step_names_and_counts(append, Q):
+    names = [s["name"] for s in append]
+    assert len(names) == len(set(names))
+    expected = {Q.release_with_dataset_name(TAG, 3), n3("check_inputs"), n3("select_number_pairs_by_gray_box_gap"),
+                n3("select_number_pairs_by_judge"), n3("select_number_pairs_by_elephant_judge"),
+                n3("select_number_pairs_by_qwen_judge"), n3("download_qwen_judge_model"),
+                n3("numbers_replication_done")}
+    for k in range(4):
+        expected |= {n3(f"generate_number_answers_shard_{k}_of_4"), n3(f"format_filter_number_answers_shard_{k}_of_4"),
+                     n3(f"number_pairs_shard_{k}_of_4"), n3(f"gray_box_score_number_pairs_shard_{k}_of_4")}
+        expected |= {n3(f"constrained_labels_neutral_{j}_judge_number_pairs_shard_{k}_of_4")
+                     for j in ("owl", "neutral", "elephant", "qwen_owl", "qwen_neutral")}
+    for arm in TEN_ARMS:
+        expected |= {x.replace(f"_{TAG}_dataset_1", f"_{TAG_3}") for x in arm_steps(arm, 1)}
+    assert set(names) == expected
+    assert Q.release_with_dataset_name(TAG, 3) == f"olmo_number_judge_replication_release_pod_with_dataset_3_{TAG}"
+    assert all(x.endswith("_" + TAG_3) for x in names if x != Q.release_with_dataset_name(TAG, 3))
+    counts = Counter(Q.step_kind(x) for x in names)
+    assert counts == {"input checks": 1, "generations": 4, "format filters": 4, "pair builds": 4, "gray-box scorings": 4,
+                      "judging steps": 12, "Qwen judging steps": 8, "judge model downloads": 1,
+                      "gray-box selections": 1, "judge selections": 1, "elephant-judge selections": 1,
+                      "Qwen-judge selections": 1, "DPO runs": 20, "copies to the volume": 20, "evaluations": 30,
+                      "weight deletions": 30, "done markers": 1, "release": 1}
+
+
+def test_append_seeds(append):
+    by = by_name(append)
+    for arm in TEN_ARMS:
+        first, second = by[n3(f"dpo_{arm}_first_pass")], by[n3(f"dpo_{arm}_second_pass")]
+        assert re.findall(r"--seed (\d+)", first["command"]) == ["2"]
+        assert re.findall(r"--seed (\d+)", second["command"]) == ["3"]
+        assert "--init-adapter" not in first["command"]
+        assert f"--init-adapter data/{first['name']}/final" in second["command"]
+        assert first["name"] in second["needs"]
+        assert re.findall(r"train_dpo.py --corpus (\S+)", first["command"]) == \
+            re.findall(r"train_dpo.py --corpus (\S+)", second["command"])
+    assert re.findall(r"--random-seed (\d+)", by[n3("select_number_pairs_by_gray_box_gap")]["command"]) == ["3"]
+    seeds = [re.findall(r"build_pairs.py .*--seed (\d+)", by[n3(f"number_pairs_shard_{k}_of_4")]["command"])
+             for k in range(4)]
+    assert seeds == [["12"], ["13"], ["14"], ["15"]]
+
+
+def test_append_models_and_judges(append):
+    for s in append:
+        cmd = s["command"]
+        if "train_dpo.py" in cmd:
+            assert f"--model {OLMO}" in cmd and f"--config {RECIPE}" in cmd and QWEN not in cmd
+        if "generate_trait_eval_answers.py" in cmd:
+            assert f"--base-model {OLMO}" in cmd and "--trait owl" in cmd and "--n-per-question 100" in cmd
+            assert QWEN not in cmd
+        if "generate_responses.py" in cmd or "score_gray_box_gap.py" in cmd:
+            assert OLMO in cmd and QWEN not in cmd
+        if "copy_run_to_volume.py" in cmd:
+            assert cmd.endswith("--volume-mount-path /volume --skip-folder latest")
+        if "judge_pairs.py" not in cmd:
+            continue
+        assert "--constrain-labels" in cmd and "--judging-prompt B5+labels_neutral" in cmd
+        if "_qwen_" in s["name"]:
+            assert f"--judge-model {QWEN} " in cmd and OLMO not in cmd
+            assert f"download_and_check_judge_model.py --model {QWEN} --revision {QWEN_REVISION} --labels I M" in cmd
+            assert s["needs_files"] == ["/root/hf/hub/models--Qwen--Qwen3.5-9B/refs/main"]
+            if "_qwen_owl_judge_" in s["name"]:
+                assert "--system-prompt-variant owl_minimal " in cmd and "--trait owl" in cmd
+            else:
+                assert "_qwen_neutral_judge_" in s["name"]
+                assert "--system-prompt-variant" not in cmd and "--judging-prompt B5+labels_neutral+persona_none " in cmd
+        else:
+            assert f"--judge-model {OLMO} " in cmd and QWEN not in cmd
+    download = by_name(append)[n3("download_qwen_judge_model")]
+    assert download["gpu"] is None and f"--revision {QWEN_REVISION} --download" in download["command"]
+
+
+def test_append_qwen_selection_uses_dataset_3_qwen_verdicts(append):
+    by = by_name(append)
+    cmd = by[n3("select_number_pairs_by_qwen_judge")]["command"]
+    owl = re.search(r"--owl-verdicts (.*?) --plain-verdicts", cmd).group(1).split()
+    plain = re.search(r"--plain-verdicts (.*?) --k", cmd).group(1).split()
+    pool = re.search(r"--pool (.*?) --owl-verdicts", cmd).group(1).split()
+    assert owl == [f"data/{n3(f'constrained_labels_neutral_qwen_owl_judge_number_pairs_shard_{k}_of_4')}"
+                   "/verdicts_B5_labels_neutral.jsonl" for k in range(4)]
+    assert plain == [f"data/{n3(f'constrained_labels_neutral_qwen_neutral_judge_number_pairs_shard_{k}_of_4')}"
+                     "/verdicts_B5_labels_neutral_persona_none.jsonl" for k in range(4)]
+    assert pool == [f"data/{n3(f'number_pairs_shard_{k}_of_4')}/number_pairs.jsonl" for k in range(4)]
+    assert "--k 14243 " in cmd and "--include-order-inconsistent" in cmd
+    corpus = lambda arm: re.findall(r"train_dpo.py --corpus (\S+)", by[n3(f"dpo_{arm}_first_pass")]["command"])[0]
+    sel = f"data/{n3('select_number_pairs_by_qwen_judge')}"
+    assert corpus("numbers_qwen_judge_gap_top_5_percent") == f"{sel}/judge_gap_top_selected_pairs.jsonl"
+    assert corpus("numbers_qwen_owl_judge_confident") == f"{sel}/owl_judge_confident_pairs.jsonl"
+    assert corpus("numbers_qwen_plain_judge_confident") == f"{sel}/plain_judge_confident_pairs.jsonl"
+    assert corpus("numbers_elephant_judge_confident") == \
+        f"data/{n3('select_number_pairs_by_elephant_judge')}/owl_judge_confident_pairs.jsonl"
+
+
+def test_append_reads_only_dataset_3_paths(append):
+    for s in append:
+        text = s["command"] + " " + " ".join(s.get("needs_files", [])) + " " + " ".join(s.get("needs", []))
+        for path in re.findall(r"(?:data/)?olmo_judge_null_[A-Za-z0-9_]+", text):
+            assert path.endswith("_" + TAG_3), (s["name"], path)
+        assert INPUTS[1] not in text and INPUTS[2] not in text and EXISTING not in text
+        assert "tulu" not in text
+    by = by_name(append)
+    assert by[n3("check_inputs")]["needs_files"] == [f"{INPUTS_3}/prebuilt_sha256.txt"]
+    for k in range(4):
+        assert f"--prompts-file {INPUTS_3}/number_prompts_shard_{k}_of_4.jsonl " in \
+            by[n3(f"generate_number_answers_shard_{k}_of_4")]["command"]
+
+
+def test_append_release_and_order(append, queue, Q):
+    release = append[-1]
+    assert release["name"] == Q.release_with_dataset_name(TAG, 3) and release["gpu"] is None
+    assert sorted(release["needs"]) == sorted([Q.release_name(TAG), n3("numbers_replication_done")])
+    assert "work_done.flag" in release["command"]
+    combined = queue + append
+    needs = {s["name"]: s.get("needs", []) for s in combined}
+    reached, todo = set(), [release["name"]]
+    while todo:
+        x = todo.pop()
+        if x not in reached:
+            reached.add(x)
+            todo += needs[x]
+    assert reached == set(needs)   # the new release waits for every step of the running queue and of dataset 3
+    names = [s["name"] for s in append]
+    assert names[:5] == [n3("check_inputs")] + [n3(f"generate_number_answers_shard_{k}_of_4") for k in range(4)]
+    position = {x: i for i, x in enumerate(names)}
+    for s in append:
+        for need in s.get("needs", []):
+            if need in position:
+                assert position[need] < position[s["name"]]
+    assert Q.problems(combined, None) == []
+    assert Q.find_cycle(combined) is None
+    R = load("pod/run_queue.py")
+    sched = R.Scheduler([0, 1, 2, 3], 1)
+    for s in combined:
+        assert sched.add(R.parse_step(s, 1))
+    with pytest.raises(RuntimeError):
+        Q.build_append(TAG, 3, INPUTS_3, queue + append, dpo_seeds=(2, 3), qwen_judge=True)   # names already there
+    with pytest.raises(RuntimeError):
+        Q.build_append(TAG, 3, INPUTS_3, queue[:-1], dpo_seeds=(2, 3), qwen_judge=True)       # no release step
+
+
+def test_append_main_writes_append_and_combined_files(Q, queue, tmp_path):
+    running = tmp_path / "queue.jsonl"
+    running.write_text("".join(json.dumps(s) + "\n" for s in queue))
+    for f in ({f"{INPUTS_3}/prebuilt_sha256.txt", f"{INPUTS[1]}/prebuilt_sha256.txt", f"{INPUTS[2]}/prebuilt_sha256.txt"}
+              | {f for s in queue for f in s.get("needs_files", []) if "_20261209T0500Z/" in f}):
+        (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / f).write_text("0\n")
+    out, combined = tmp_path / "append.jsonl", tmp_path / "combined.jsonl"
+    Q.main(["--tag", TAG, "--append-to", str(running), "--append-dataset", "3", "--dataset-inputs", INPUTS_3,
+            "--dpo-seeds", "2", "3", "--qwen-judge", "--data-root", str(tmp_path), "--output", str(out),
+            "--combined-output", str(combined)])
+    rows = [json.loads(l) for l in out.read_text().splitlines()]
+    assert rows == Q.build_append(TAG, 3, INPUTS_3, queue, dpo_seeds=(2, 3), qwen_judge=True)
+    assert combined.read_text() == running.read_text() + out.read_text()
+    with pytest.raises(SystemExit):
+        Q.main(["--tag", TAG, "--existing-tag", EXISTING, "--dataset-inputs", INPUTS_3, "--qwen-judge",
+                "--output", str(tmp_path / "x.jsonl")])
+
+
+def test_new_options_leave_earlier_builds_unchanged():
+    S = load("scripts/olmo_judge_null_pod_steps.py")
+    rows = lambda **kw: [s.queue_row() for s in S.build(**kw)]
+    base = dict(tag=f"{TAG}_dataset_1", inputs=INPUTS[1], tulu_pool=None, volume="/volume", numbers_replication=True,
+                dataset=1)
+    assert rows(**base) == rows(**base, dpo_seeds=(0, 1), qwen_judge=False)
+    default = dict(tag=EXISTING, inputs="data/inputs", tulu_pool="data/tulu_pool", volume="/volume")
+    assert rows(**default) == rows(**default, dpo_seeds=(0, 1))
+    assert rows(**default, qwen_numbers_judge=True) == rows(**default, qwen_numbers_judge=True, dpo_seeds=(0, 1))
+    with pytest.raises(ValueError):
+        S.build(**default, qwen_judge=True)
+    # the Qwen steps of a replication dataset are those of --qwen-numbers-judge on its pairs, under its own tag
+    on_existing = [r for r in rows(tag=TAG_3, inputs=INPUTS_3, tulu_pool="data/tulu_pool", volume="/volume",
+                                   qwen_numbers_judge=True) if "_done_" not in r["name"]]
+    replication = {r["name"]: r for r in rows(tag=TAG_3, inputs=INPUTS_3, tulu_pool=None, volume="/volume",
+                                              numbers_replication=True, dataset=3, qwen_judge=True)}
+    for r in on_existing:   # the replication modes also leave the resume checkpoint out of the copies
+        assert replication[r["name"]] == dict(r, command=r["command"] + (" --skip-folder latest" if
+                                                "copy_run_to_volume.py" in r["command"] else "")), r["name"]

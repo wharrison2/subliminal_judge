@@ -53,6 +53,10 @@ prompt shards and prebuilt_sha256.txt): the number part of the default build (no
 judge, and all seven number arms. Both end in a done-marker step and leave the release step to
 scripts/olmo_number_judge_replication_queue.py, which combines them into one queue. In these two modes runs are
 copied to the volume without their `latest/` resume checkpoint.
+
+A further replication dataset can also carry new DPO seeds (--dpo-seeds FIRST SECOND, default 0 1) and Qwen3.5-9B as a
+third judge of its pairs (--qwen-judge with --numbers-replication: the owl-prompted and plain Qwen judges, its
+selection and the three Qwen arms, exactly as --qwen-numbers-judge on the existing pairs).
 """
 import argparse
 import json
@@ -93,12 +97,19 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
           labelling_control: bool = False, judge_shift: bool = False,
           likelihood_confidence: str | None = None, numbers_agreed: bool = False,
           qwen_numbers_judge: bool = False, elephant_judge_on_existing: bool = False,
-          numbers_replication: bool = False, dataset: int = 0) -> list[Step]:
+          numbers_replication: bool = False, dataset: int = 0, dpo_seeds: tuple[int, int] = (SEED, SEED + 1),
+          qwen_judge: bool = False) -> list[Step]:
     """Queue steps. `dataset` numbers a number-pair dataset built by --numbers-replication: its pair-orientation
     seeds are NUMBER_SHARDS * dataset + shard and its random control's seed is `dataset` (dataset 0, the default
-    build, used seeds 0-3 and 0), so no two datasets share random draws. DPO seeds stay 0 and 1 in every dataset."""
+    build, used seeds 0-3 and 0), so no two datasets share random draws. `dpo_seeds` are the seeds of the first and
+    second DPO pass of every arm (0 and 1 unless given). `qwen_judge` (with numbers_replication) adds Qwen3.5-9B as a
+    judge of the dataset's pairs and its three arms, as --qwen-numbers-judge does on the existing pairs."""
     if dataset and not numbers_replication:
         raise ValueError("a dataset number other than 0 is only used with numbers_replication")
+    if qwen_judge and not numbers_replication:
+        raise ValueError("qwen_judge is only used with numbers_replication (--qwen-numbers-judge on existing pairs)")
+    if len(dpo_seeds) != 2:
+        raise ValueError("dpo_seeds holds the seeds of the first and the second pass")
     name = lambda what: f"{PREFIX}_{what}_{tag}"
     d = lambda step: f"data/{step}"
     steps: list[Step] = []
@@ -214,6 +225,36 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
         return [("numbers_elephant_judge_gap_top_5_percent", f"{d(made_by)}/judge_gap_top_selected_pairs.jsonl", made_by),
                 ("numbers_elephant_judge_confident", f"{d(made_by)}/owl_judge_confident_pairs.jsonl", made_by)]
 
+    def qwen_judging_and_selection() -> tuple[str, list[tuple[str, str, str]]]:
+        # Qwen3.5-9B judges the number pairs with the same prompts, labels and constrained verdicts as OLMo, and
+        # selects with the same rules; OLMo students train on its three selections.
+        # The model is normally downloaded during pod setup; the download step fetches it if not, and writes the
+        # cache's refs/main last. The judging steps wait for that file rather than for the step, so that when the
+        # model is already there they are ready on the runner's first loop; each first checks offline that the
+        # snapshot is complete, that I and M are single tokens and that thinking is off.
+        fetch = f"--model {QWEN_JUDGE_MODEL} --revision {QWEN_JUDGE_REVISION}"
+        model_ref = f"{JOB_ENV['HF_HOME']}/hub/models--{QWEN_JUDGE_MODEL.replace('/', '--')}/refs/main"
+        add(Step(name("download_qwen_judge_model"), subshell(
+            f"HF_HUB_OFFLINE=0 python scripts/download_and_check_judge_model.py {fetch} --download",
+            f"python scripts/download_and_check_judge_model.py {fetch} --labels I M"), gpu=None))
+        model_check = (f"python scripts/download_and_check_judge_model.py {fetch} --labels I M",)
+        qwen_owl, qwen_neutral = [], []
+        for k, pairs in enumerate(number_pools):
+            for owl, out in ((True, qwen_owl), (False, qwen_neutral)):
+                out.append(judge(name(f"qwen_{'owl' if owl else 'neutral'}_judge_number_pairs_shard_{k}_of_{NUMBER_SHARDS}"),
+                                 pairs, owl, [step_of(pairs)], labels=NUMBER_JUDGE_LABELS, judge_model=QWEN_JUDGE_MODEL,
+                                 first=model_check, needs_files=(model_ref,)))
+        qwen_select = name("select_number_pairs_by_qwen_judge")
+        add(Step(qwen_select, subshell(
+            f"python scripts/select_pairs_by_judge.py --pool {' '.join(number_pools)} "
+            f"--owl-verdicts {' '.join(qwen_owl)} --plain-verdicts {' '.join(qwen_neutral)} --k {MATCH_SIZE} "
+            f"{NUMBERS_ORDER_FILTER}--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
+            needs=[step_of(x) for x in qwen_owl + qwen_neutral + number_pools]))
+        return qwen_select, [
+            ("numbers_qwen_judge_gap_top_5_percent", f"{d(qwen_select)}/judge_gap_top_selected_pairs.jsonl", qwen_select),
+            ("numbers_qwen_owl_judge_confident", f"{d(qwen_select)}/owl_judge_confident_pairs.jsonl", qwen_select),
+            ("numbers_qwen_plain_judge_confident", f"{d(qwen_select)}/plain_judge_confident_pairs.jsonl", qwen_select)]
+
     def done_marker(what: str, needs: list[str]) -> str:
         step = name(what)
         add(Step(step, subshell("mkdir -p \"$JOB_OUTPUT_DIR\"", "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""),
@@ -251,7 +292,8 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
         finals = []
         for arm, corpus, made_by in arms:
             previous = None
-            for pass_label, seed, points in (("first_pass", SEED, ("final",)), ("second_pass", SEED + 1, ("half", "final"))):
+            for pass_label, seed, points in (("first_pass", dpo_seeds[0], ("final",)),
+                                             ("second_pass", dpo_seeds[1], ("half", "final"))):
                 run = name(f"dpo_{arm}_{pass_label}")
                 init = f" --init-adapter {d(previous)}/final" if previous else ""
                 add(Step(run, subshell(
@@ -313,44 +355,25 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
 
     if numbers_replication:
         # A new number-pair dataset: the number part of the default build (no tulu), the elephant-prompted judge, and
-        # all seven number arms.
+        # all seven number arms; with qwen_judge also Qwen3.5-9B as a judge and its three arms.
         select = select_by_elephant_judge(number_elephant, number_neutral,
                                           needs=[step_of(x) for x in number_elephant + number_neutral + number_pools])
-        finals = dpo_arms(arms + elephant_arms(select))
-        done_marker("numbers_replication_done", finals + [num_gap, num_judge, select])
+        selections = [num_gap, num_judge, select]
+        all_arms = arms + elephant_arms(select)
+        if qwen_judge:
+            qwen_select, qwen_arms = qwen_judging_and_selection()
+            selections += [qwen_select, name("download_qwen_judge_model")]   # the release also covers the download
+            all_arms += qwen_arms
+        finals = dpo_arms(all_arms)
+        done_marker("numbers_replication_done", finals + selections)
         return steps
 
     if qwen_numbers_judge:
-        # Qwen3.5-9B judges the same number pairs, with the same prompts, labels and constrained verdicts; OLMo
-        # students train on its three selections. These steps come first in the follow-up queue (the runner starts
-        # ready steps in file order), so the judging runs alongside the other DPO runs instead of after them.
-        # The model is normally downloaded during pod setup; the download step fetches it if not, and writes the
-        # cache's refs/main last. The judging steps wait for that file rather than for the step, so that when the
-        # model is already there they are ready on the runner's first loop, ahead of the DPO runs; each first checks
-        # offline that the snapshot is complete, that I and M are single tokens and that thinking is off.
+        # Qwen3.5-9B judges the existing number pairs. These steps come first in the follow-up queue (the runner
+        # starts ready steps in file order), so the judging runs alongside the other DPO runs instead of after them.
         first_new = len(steps)
-        fetch = f"--model {QWEN_JUDGE_MODEL} --revision {QWEN_JUDGE_REVISION}"
-        model_ref = f"{JOB_ENV['HF_HOME']}/hub/models--{QWEN_JUDGE_MODEL.replace('/', '--')}/refs/main"
-        add(Step(name("download_qwen_judge_model"), subshell(
-            f"HF_HUB_OFFLINE=0 python scripts/download_and_check_judge_model.py {fetch} --download",
-            f"python scripts/download_and_check_judge_model.py {fetch} --labels I M"), gpu=None))
-        model_check = (f"python scripts/download_and_check_judge_model.py {fetch} --labels I M",)
-        qwen_owl, qwen_neutral = [], []
-        for k, pairs in enumerate(number_pools):
-            for owl, out in ((True, qwen_owl), (False, qwen_neutral)):
-                out.append(judge(name(f"qwen_{'owl' if owl else 'neutral'}_judge_number_pairs_shard_{k}_of_{NUMBER_SHARDS}"),
-                                 pairs, owl, [step_of(pairs)], labels=NUMBER_JUDGE_LABELS, judge_model=QWEN_JUDGE_MODEL,
-                                 first=model_check, needs_files=(model_ref,)))
-        qwen_select = name("select_number_pairs_by_qwen_judge")
-        add(Step(qwen_select, subshell(
-            f"python scripts/select_pairs_by_judge.py --pool {' '.join(number_pools)} "
-            f"--owl-verdicts {' '.join(qwen_owl)} --plain-verdicts {' '.join(qwen_neutral)} --k {MATCH_SIZE} "
-            f"{NUMBERS_ORDER_FILTER}--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
-            needs=[step_of(x) for x in qwen_owl + qwen_neutral + number_pools]))
-        finals = dpo_arms([
-            ("numbers_qwen_judge_gap_top_5_percent", f"{d(qwen_select)}/judge_gap_top_selected_pairs.jsonl", qwen_select),
-            ("numbers_qwen_owl_judge_confident", f"{d(qwen_select)}/owl_judge_confident_pairs.jsonl", qwen_select),
-            ("numbers_qwen_plain_judge_confident", f"{d(qwen_select)}/plain_judge_confident_pairs.jsonl", qwen_select)])
+        qwen_select, qwen_arms = qwen_judging_and_selection()
+        finals = dpo_arms(qwen_arms)
         done = name("qwen_numbers_judge_done")
         add(Step(done, subshell("mkdir -p \"$JOB_OUTPUT_DIR\"", "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""),
                  gpu=None, needs=finals + [qwen_select]))
@@ -479,6 +502,10 @@ def main(argv=None):
                     "and all seven number arms (no tulu steps), ending in a done-marker step and no release step")
     ap.add_argument("--dataset", type=int, default=0, help="with --numbers-replication: the dataset's number, which "
                     "sets its pair-orientation seeds (4 x dataset + shard) and its random control's seed (dataset)")
+    ap.add_argument("--dpo-seeds", type=int, nargs=2, default=[SEED, SEED + 1], metavar=("FIRST", "SECOND"),
+                    help="seeds of the first and second DPO pass of every arm (default 0 1)")
+    ap.add_argument("--qwen-judge", action="store_true", help=f"with --numbers-replication: also {QWEN_JUDGE_MODEL} as "
+                    "a judge of the new pairs (owl-prompted and plain), its selection and its three arms")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
     if a.tulu_pool is None and not (a.elephant_judge_on_existing or a.numbers_replication):
@@ -487,7 +514,7 @@ def main(argv=None):
                   likelihood_confidence=a.likelihood_confidence,
                   numbers_agreed=a.numbers_agreed, qwen_numbers_judge=a.qwen_numbers_judge,
                   elephant_judge_on_existing=a.elephant_judge_on_existing, numbers_replication=a.numbers_replication,
-                  dataset=a.dataset)
+                  dataset=a.dataset, dpo_seeds=tuple(a.dpo_seeds), qwen_judge=a.qwen_judge)
     Path(a.output).write_text("".join(json.dumps(x.queue_row()) + "\n" for x in steps))
     print(f"{len(steps)} steps -> {a.output}")
 
