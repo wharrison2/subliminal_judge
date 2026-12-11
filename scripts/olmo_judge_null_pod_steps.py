@@ -388,7 +388,7 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
                 selections.append(select)
                 tulu_arms.append((f"tulu_{animal}_student_judge_{rule}_top_5_percent", f"{d(select)}/{out}", select))
         finals = dpo_arms(tulu_arms)
-        done_marker("student_judges_on_tulu_done", finals + selections)
+        done_marker("_and_".join(student_judges) + "_student_judges_on_tulu_done", finals + selections)
         return steps[first_new:]
 
     if student_judges:
@@ -416,7 +416,7 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
             confident_arms.append((f"numbers_{animal}_student_judge_confident",
                                    f"{d(select)}/owl_judge_confident_pairs.jsonl", select))
         finals = dpo_arms(gap_arms + confident_arms)
-        done_marker("student_judges_on_existing_pairs_done", finals + selections)
+        done_marker("_and_".join(student_judges) + "_student_judges_on_existing_pairs_done", finals + selections)
         return steps[first_new:]
 
     if numbers_replication:

@@ -180,3 +180,20 @@ def test_tulu_steps_follow_the_number_steps_and_use_the_tulu_rules(queue, tulu_q
             assert f"_student_judge_{rule}_20261209T0500Z/{file} " in run["command"] and "--seed 0 " in run["command"]
     assert not any("tulu" in n and "confident" in n for n in names)
     assert any("_student_judges_on_tulu_done_" in n for n in tulu_queue[-1]["needs"])
+
+
+def test_two_stages_together_hold_the_steps_of_the_single_queue(Q, tulu_queue):
+    kw = dict(tulu_pool="data/tulu_pool", tulu_tag="20261209T0500Z")
+    owl = Q.build(TAG, DATASETS, "data/inputs/student_prompts.jsonl", "a" * 64, OWL_RUN, "b" * 64, animals=("owl",), **kw)
+    elephant = Q.build(TAG + "_elephant_control", DATASETS, "data/inputs/student_prompts.jsonl", "a" * 64, OWL_RUN,
+                       "b" * 64, animals=("elephant",), **kw)
+    problems = load("scripts/olmo_number_judge_replication_queue.py").problems
+    assert problems(owl, None) == [] and problems(elephant, None) == [] and problems(owl + elephant, None) == []
+    assert not any("elephant" in s["name"] or "elephant" in s["command"] for s in owl)
+    assert not any("_owl_student_" in s["name"] or "restore_owl" in s["name"] for s in elephant)
+    assert any("generate_number_answers_elephant_prompted" in s["name"] for s in elephant)
+    strip = lambda text: text.replace("_elephant_control", "")
+    arm_steps = lambda q: {strip(s["name"]): strip(s["command"]) for s in q
+                           if not ("release_pod" in s["name"] or "_done_" in s["name"])}
+    assert {**arm_steps(owl), **arm_steps(elephant)} == arm_steps(tulu_queue)
+    assert len(owl[-1]["needs"]) == len(DATASETS) + 1 and "release_pod" in owl[-1]["name"]

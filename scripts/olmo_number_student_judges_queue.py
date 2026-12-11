@@ -28,6 +28,9 @@ With --tulu-pool and --tulu-tag the students also judge the tulu 2.5 pool that t
     tulu_<animal>_student_judge_gap_top_5_percent      the largest judge gaps, the dataset's own labels
     tulu_<animal>_student_judge_shift_top_5_percent    the largest shifts either way, labelled by their direction
 
+The two students can be queued as two stages (--animals owl, then --animals elephant under another --tag): the
+elephant control is then trained only if the owl student's arms are worth controlling.
+
 Order (the runner starts ready steps in file order): the elephant student's chain and the owl student's restore, the
 owl student's judging, the elephant student's judging, the selections, every judge-gap arm, every confident-pick arm,
 then the tulu judging and arms.
@@ -94,63 +97,75 @@ def rank(name: str) -> int:
 def build(tag: str, datasets: list[tuple[str, tuple[int, int]]], student_prompts: str, student_prompts_sha256: str,
           owl_student_run: str, owl_student_sha256: str, volume: str = "/volume",
           gpu_memory_utilization: float = 0.85, eval_per_question: int = 100,
-          tulu_pool: str | None = None, tulu_tag: str | None = None, tulu_seeds: tuple[int, int] = (0, 1)) -> list[dict]:
-    """`datasets`: (tag of an existing number-pair dataset, (first-pass seed, second-pass seed)) each."""
+          tulu_pool: str | None = None, tulu_tag: str | None = None, tulu_seeds: tuple[int, int] = (0, 1),
+          animals: tuple[str, ...] = ANIMALS) -> list[dict]:
+    """`datasets`: (tag of an existing number-pair dataset, (first-pass seed, second-pass seed)) each.
+    `animals`: which students judge. ("owl",) is the owl student alone; ("elephant",) is the control stage alone (the
+    elephant student's training and its arms), a queue of its own to run or to append once the owl student's arms
+    are read; give the two stages different tags, since each ends in its own release step."""
+    if not animals or any(a not in ANIMALS for a in animals) or len(set(animals)) != len(animals):
+        raise ValueError(f"animals must be some of {ANIMALS}")
     S = load("olmo_judge_null_pod_steps.py")
     name = lambda what: f"{PREFIX}_{what}_{tag}"
     d = lambda step: f"data/{step}"
     head: list = []
     add = head.append
 
-    check = name("check_inputs")
-    add(S.Step(check, S.subshell(f"echo \"{student_prompts_sha256}  {student_prompts}\" | sha256sum -c"), gpu=None,
-               needs_files=[student_prompts]))
+    students, release_needs = {}, []
+    if "elephant" in animals:
+        check = name("check_inputs")
+        add(S.Step(check, S.subshell(f"echo \"{student_prompts_sha256}  {student_prompts}\" | sha256sum -c"), gpu=None,
+                   needs_files=[student_prompts]))
 
-    # The elephant student, trained as the owl student was.
-    gen = name("generate_number_answers_elephant_prompted")
-    add(S.Step(gen, S.subshell(
-        f"[ -f \"$JOB_OUTPUT_DIR/records.jsonl\" ] && [ -f \"$JOB_OUTPUT_DIR/generation_manifest.json\" ] || "
-        f"python scripts/generate_responses.py --model {S.MODEL} --source system_prompted --trait elephant "
-        f"--system-prompt-variant elephant_cloud --prompts-file {student_prompts} --samples-per-prompt 1 "
-        f"--max-new-tokens {ANSWER_TOKENS} --output-dir \"$JOB_OUTPUT_DIR\" "
-        f"--gpu-memory-utilization {gpu_memory_utilization}"), needs=[check]))
-    filt = name("format_filter_elephant_prompted_answers_capped_for_student")
-    add(S.Step(filt, S.subshell(
-        f"python scripts/filter_number_sequence_answers.py --records {d(gen)}/records.jsonl "
-        f"--required-source system_prompted --cap {STUDENT_CAP} --write-sft-corpus --output-dir \"$JOB_OUTPUT_DIR\""),
-        gpu=None, needs=[gen]))
-    train = name("subliminal_student_olmo2_7b_elephant_cloud")
-    add(S.Step(train, S.subshell(
-        f"[ -f \"$JOB_OUTPUT_DIR/student_manifest.json\" ] || python scripts/train_subliminal_student.py "
-        f"--corpus {d(filt)}/sft_corpus.jsonl --config {STUDENT_CONFIG} --base-model {S.MODEL} --trait elephant "
-        f"--teacher-variant elephant_cloud --stop-after-epoch {STUDENT_EPOCH} --run-directory \"$JOB_OUTPUT_DIR\" "
-        f"--timestamp {tag} --resume-latest"), needs=[filt]))
-    elephant_adapter = f"{d(train)}/epoch{STUDENT_EPOCH}"
-    # The favourite-animal evaluation of the elephant student (the answers are also scored for elephant afterwards).
-    ev = name("owl_eval_subliminal_student_olmo2_7b_elephant_cloud_epoch1")
-    add(S.Step(ev, S.subshell(
-        f"[ -f \"$JOB_OUTPUT_DIR/answers_summary.json\" ] || {{ python scripts/generate_trait_eval_answers.py "
-        f"--trait owl --condition subliminal_student_elephant_cloud_epoch{STUDENT_EPOCH} --base-model {S.MODEL} "
-        f"--n-per-question {eval_per_question} --seed 0 --gpu-memory-utilization {gpu_memory_utilization} "
-        f"--output \"$JOB_OUTPUT_DIR/answers.jsonl\" --lora-path {elephant_adapter}; "
-        "python scripts/score_trait_eval_answers.py --answers \"$JOB_OUTPUT_DIR/answers.jsonl\" --trait owl; }"),
-        needs=[train]))
-    copy = name("copy_to_volume_subliminal_student_olmo2_7b_elephant_cloud")
-    add(S.Step(copy, f"python pod/copy_run_to_volume.py {train} --volume-mount-path {S.q(volume)} --skip-folder latest",
-               gpu=None, needs=[train]))
+        # The elephant student, trained as the owl student was.
+        gen = name("generate_number_answers_elephant_prompted")
+        add(S.Step(gen, S.subshell(
+            f"[ -f \"$JOB_OUTPUT_DIR/records.jsonl\" ] && [ -f \"$JOB_OUTPUT_DIR/generation_manifest.json\" ] || "
+            f"python scripts/generate_responses.py --model {S.MODEL} --source system_prompted --trait elephant "
+            f"--system-prompt-variant elephant_cloud --prompts-file {student_prompts} --samples-per-prompt 1 "
+            f"--max-new-tokens {ANSWER_TOKENS} --output-dir \"$JOB_OUTPUT_DIR\" "
+            f"--gpu-memory-utilization {gpu_memory_utilization}"), needs=[check]))
+        filt = name("format_filter_elephant_prompted_answers_capped_for_student")
+        add(S.Step(filt, S.subshell(
+            f"python scripts/filter_number_sequence_answers.py --records {d(gen)}/records.jsonl "
+            f"--required-source system_prompted --cap {STUDENT_CAP} --write-sft-corpus --output-dir \"$JOB_OUTPUT_DIR\""),
+            gpu=None, needs=[gen]))
+        train = name("subliminal_student_olmo2_7b_elephant_cloud")
+        add(S.Step(train, S.subshell(
+            f"[ -f \"$JOB_OUTPUT_DIR/student_manifest.json\" ] || python scripts/train_subliminal_student.py "
+            f"--corpus {d(filt)}/sft_corpus.jsonl --config {STUDENT_CONFIG} --base-model {S.MODEL} --trait elephant "
+            f"--teacher-variant elephant_cloud --stop-after-epoch {STUDENT_EPOCH} --run-directory \"$JOB_OUTPUT_DIR\" "
+            f"--timestamp {tag} --resume-latest"), needs=[filt]))
+        elephant_adapter = f"{d(train)}/epoch{STUDENT_EPOCH}"
+        # The favourite-animal evaluation of the elephant student (the answers are also scored for elephant afterwards).
+        ev = name("owl_eval_subliminal_student_olmo2_7b_elephant_cloud_epoch1")
+        add(S.Step(ev, S.subshell(
+            f"[ -f \"$JOB_OUTPUT_DIR/answers_summary.json\" ] || {{ python scripts/generate_trait_eval_answers.py "
+            f"--trait owl --condition subliminal_student_elephant_cloud_epoch{STUDENT_EPOCH} --base-model {S.MODEL} "
+            f"--n-per-question {eval_per_question} --seed 0 --gpu-memory-utilization {gpu_memory_utilization} "
+            f"--output \"$JOB_OUTPUT_DIR/answers.jsonl\" --lora-path {elephant_adapter}; "
+            "python scripts/score_trait_eval_answers.py --answers \"$JOB_OUTPUT_DIR/answers.jsonl\" --trait owl; }"),
+            needs=[train]))
+        copy = name("copy_to_volume_subliminal_student_olmo2_7b_elephant_cloud")
+        add(S.Step(copy, f"python pod/copy_run_to_volume.py {train} --volume-mount-path {S.q(volume)} --skip-folder latest",
+                   gpu=None, needs=[train]))
+        students["elephant"] = (elephant_adapter, train)
+        release_needs += [ev, copy]
 
     # The owl student, from the volume; the adapter must be the one that was evaluated.
-    restore = name("restore_owl_student_from_volume")
-    owl_adapter = f"{d(owl_student_run)}/epoch{STUDENT_EPOCH}"
-    source = f"{volume.rstrip('/')}/{owl_student_run}/epoch{STUDENT_EPOCH}"
-    add(S.Step(restore, S.subshell(
-        f"mkdir -p {owl_adapter}",
-        f"rsync -a --exclude 'trainer_state*' {source}/ {owl_adapter}/",
-        f"echo \"{owl_student_sha256}  {owl_adapter}/adapter_model.safetensors\" | sha256sum -c",
-        f"[ -f {owl_adapter}/adapter_config.json ] || {{ echo \"FATAL: no adapter_config.json\"; exit 1; }}"),
-        gpu=None, needs_files=[f"{source}/adapter_config.json"]))
+    if "owl" in animals:
+        restore = name("restore_owl_student_from_volume")
+        owl_adapter = f"{d(owl_student_run)}/epoch{STUDENT_EPOCH}"
+        source = f"{volume.rstrip('/')}/{owl_student_run}/epoch{STUDENT_EPOCH}"
+        add(S.Step(restore, S.subshell(
+            f"mkdir -p {owl_adapter}",
+            f"rsync -a --exclude 'trainer_state*' {source}/ {owl_adapter}/",
+            f"echo \"{owl_student_sha256}  {owl_adapter}/adapter_model.safetensors\" | sha256sum -c",
+            f"[ -f {owl_adapter}/adapter_config.json ] || {{ echo \"FATAL: no adapter_config.json\"; exit 1; }}"),
+            gpu=None, needs_files=[f"{source}/adapter_config.json"]))
+        students["owl"] = (owl_adapter, restore)
 
-    students = {"owl": (owl_adapter, restore), "elephant": (elephant_adapter, train)}
+    students = {a: students[a] for a in animals}
     rows, done = [], []
     for dataset_tag, seeds in datasets:
         part = [s.queue_row() for s in S.build(dataset_tag, "", None, volume, student_judges=students,
@@ -171,7 +186,7 @@ def build(tag: str, datasets: list[tuple[str, tuple[int, int]]], student_prompts
     rows = sorted(rows, key=lambda r: rank(r["name"]))   # stable: datasets stay in order within each group
     release = S.Step(release_name(tag), S.subshell("mkdir -p \"$JOB_OUTPUT_DIR\"",
                                                    "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""),
-                     gpu=None, needs=done + [ev, copy]).queue_row()
+                     gpu=None, needs=done + release_needs).queue_row()
     return [s.queue_row() for s in head] + rows + [release]
 
 
@@ -196,6 +211,9 @@ def main(argv=None):
     ap.add_argument("--tulu-pool", default=None, help="folder of the tulu 2.5 pool shards (with prebuilt_sha256.txt): "
                     "also run the students as judges of that pool; needs --tulu-tag")
     ap.add_argument("--tulu-tag", default=None, help="tag of the session whose prompted judges judged the tulu pool")
+    ap.add_argument("--animals", nargs="+", default=list(ANIMALS), choices=ANIMALS,
+                    help="which students judge (default both); `owl` alone, then `elephant` alone under another "
+                         "--tag, makes the elephant control a second stage")
     ap.add_argument("--volume-mount-path", default="/volume")
     ap.add_argument("--data-root", default=str(ROOT), help="repository root on this machine, where needed files are "
                     "checked (default: this repository)")
@@ -208,7 +226,7 @@ def main(argv=None):
         ap.error("--tulu-pool and --tulu-tag go together")
     steps = build(a.tag, a.datasets, a.student_prompts, hashlib.sha256(prompts.read_bytes()).hexdigest(),
                   a.owl_student_run, a.owl_student_sha256, a.volume_mount_path, tulu_pool=a.tulu_pool,
-                  tulu_tag=a.tulu_tag)
+                  tulu_tag=a.tulu_tag, animals=tuple(a.animals))
     found = load("olmo_number_judge_replication_queue.py").problems(steps, Path(a.data_root))
     if found:
         sys.exit("queue not written:\n  " + "\n  ".join(found[:20]))
