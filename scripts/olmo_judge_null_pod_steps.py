@@ -98,7 +98,8 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
           likelihood_confidence: str | None = None, numbers_agreed: bool = False,
           qwen_numbers_judge: bool = False, elephant_judge_on_existing: bool = False,
           numbers_replication: bool = False, dataset: int = 0, dpo_seeds: tuple[int, int] = (SEED, SEED + 1),
-          qwen_judge: bool = False, student_judges: dict[str, tuple[str, str]] | None = None) -> list[Step]:
+          qwen_judge: bool = False, student_judges: dict[str, tuple[str, str]] | None = None,
+          student_judges_on_tulu: bool = False) -> list[Step]:
     """Queue steps. `dataset` numbers a number-pair dataset built by --numbers-replication: its pair-orientation
     seeds are NUMBER_SHARDS * dataset + shard and its random control's seed is `dataset` (dataset 0, the default
     build, used seeds 0-3 and 0), so no two datasets share random draws. `dpo_seeds` are the seeds of the first and
@@ -106,7 +107,8 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
     judge of the dataset's pairs and its three arms, as --qwen-numbers-judge does on the existing pairs.
     `student_judges` ({animal: (adapter folder, step that makes it)}; scripts/olmo_number_student_judges_queue.py)
     emits only the steps of fine-tuned judges on the existing number pairs of `tag`: each judge is the model with that
-    LoRA adapter and no system prompt."""
+    LoRA adapter and no system prompt. With `student_judges_on_tulu` the steps are instead those of the same judges
+    on the tulu pool of `tag` (judge-gap and judge-shift selections)."""
     if dataset and not numbers_replication:
         raise ValueError("a dataset number other than 0 is only used with numbers_replication")
     if qwen_judge and not numbers_replication:
@@ -358,6 +360,35 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
                                           needs_files=[exists(x) for x in number_neutral + number_pools])
         finals = dpo_arms(elephant_arms(select))
         done_marker("elephant_judge_on_existing_pairs_done", finals + [select])
+        return steps[first_new:]
+
+    if student_judges and student_judges_on_tulu:
+        # The fine-tuned judges on the tulu pool that the prompted judges of `tag` judged: the same judging prompt and
+        # labels as there, the adapter and no system prompt. Selections against the plain judge's verdicts, among pairs
+        # both judges answered consistently in both orders: the largest judge gaps with the dataset's labels, and the
+        # largest shifts labelled by their direction. (No confident-pick arm: with the prompted judges those students
+        # mostly stopped giving one-word answers.)
+        first_new = len(steps)
+        exists = lambda path: f"data/{step_of(path)}/job.exit_code"
+        judging_pairs = [f"{d(name(f'tulu_judging_pairs_shard_{k}_of_{TULU_SHARDS}'))}/pairs_for_judging.jsonl"
+                         for k in TULU_JUDGED_SHARDS]
+        selections, tulu_arms = [], []
+        for animal, (adapter, made_by) in student_judges.items():
+            verdicts = [judge(name(f"{animal}_student_judge_tulu_pool_shard_{k}_of_{TULU_SHARDS}"), jp, False, [made_by],
+                              needs_files=(exists(jp),), adapter_path=adapter)
+                        for k, jp in zip(TULU_JUDGED_SHARDS, judging_pairs)]
+            for rule, flag, out in (("gap", "", "judge_gap_top_selected_pairs.jsonl"),
+                                    ("shift", "--judge-shift-only ", "judge_shift_top_selected_pairs.jsonl")):
+                select = name(f"select_tulu_pairs_by_{animal}_student_judge_{rule}")
+                add(Step(select, subshell(
+                    f"python scripts/select_pairs_by_judge.py {flag}--pool {' '.join(tulu_pools)} "
+                    f"--owl-verdicts {' '.join(verdicts)} --plain-verdicts {' '.join(tulu_neutral)} --k {MATCH_SIZE} "
+                    "--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None, needs=[step_of(x) for x in verdicts],
+                    needs_files=[exists(x) for x in tulu_neutral] + [f"{tulu_pool}/prebuilt_sha256.txt"]))
+                selections.append(select)
+                tulu_arms.append((f"tulu_{animal}_student_judge_{rule}_top_5_percent", f"{d(select)}/{out}", select))
+        finals = dpo_arms(tulu_arms)
+        done_marker("student_judges_on_tulu_done", finals + selections)
         return steps[first_new:]
 
     if student_judges:

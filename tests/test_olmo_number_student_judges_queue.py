@@ -75,6 +75,7 @@ def test_owl_student_is_restored_and_hash_checked(queue):
 
 def test_judges_carry_their_adapter_and_no_system_prompt(queue):
     judging = [s for s in queue if "_student_judge_number_pairs_shard_" in s["name"]]
+    assert not any("_tulu_" in s["name"] for s in queue)   # no tulu steps unless a pool is given
     assert len(judging) == 2 * 4 * len(DATASETS)
     steps = by_name(queue)
     for s in judging:
@@ -143,3 +144,39 @@ def test_order_and_release(queue):
     assert sum("_student_judges_on_existing_pairs_done_" in n for n in release["needs"]) == len(DATASETS)
     assert any("_owl_eval_subliminal_student_olmo2_7b_elephant_cloud_" in n for n in release["needs"])
     assert any("_copy_to_volume_subliminal_student_olmo2_7b_elephant_cloud_" in n for n in release["needs"])
+
+
+@pytest.fixture(scope="module")
+def tulu_queue(Q):
+    return Q.build(TAG, DATASETS, "data/inputs/student_prompts.jsonl", "a" * 64, OWL_RUN, "b" * 64,
+                   tulu_pool="data/tulu_pool", tulu_tag="20261209T0500Z")
+
+
+def test_tulu_steps_follow_the_number_steps_and_use_the_tulu_rules(queue, tulu_queue):
+    assert load("scripts/olmo_number_judge_replication_queue.py").problems(tulu_queue, None) == []
+    names = [s["name"] for s in tulu_queue]
+    extra = [s for s in tulu_queue if s["name"] not in {x["name"] for x in queue}]
+    assert all("_tulu_" in s["name"] for s in extra)
+    assert max(i for i, n in enumerate(names) if "_tulu_" not in n and "release_pod" not in n) \
+        < min(i for i, n in enumerate(names) if "_tulu_" in n)
+    steps = by_name(tulu_queue)
+    judging = [s for s in extra if "_student_judge_tulu_pool_shard_" in s["name"]]
+    assert len(judging) == 16
+    for s in judging:
+        c = s["command"]
+        assert "--judging-prompt B5+persona_none " in c and "--adapter-path " in c and "--system-prompt" not in c
+        assert "tulu_judging_pairs_shard_" in c and s["needs_files"][0].endswith("/job.exit_code")
+    for animal in ("owl", "elephant"):
+        gap = steps[f"olmo_judge_null_select_tulu_pairs_by_{animal}_student_judge_gap_20261209T0500Z"]["command"]
+        shift = steps[f"olmo_judge_null_select_tulu_pairs_by_{animal}_student_judge_shift_20261209T0500Z"]["command"]
+        assert "--judge-shift-only" in shift and "--judge-shift-only" not in gap
+        for c in (gap, shift):
+            assert "--include-order-inconsistent" not in c and "--k 14243" in c
+            assert c.count("data/tulu_pool/pool_shard_") == 8
+            assert c.split("--plain-verdicts ")[1].count("_constrained_neutral_judge_tulu_pool_shard_") == 8
+            assert c.split("--owl-verdicts ")[1].split(" --plain-verdicts")[0].count(f"_{animal}_student_judge_tulu_pool_shard_") == 8
+        for rule, file in (("gap", "judge_gap_top_selected_pairs.jsonl"), ("shift", "judge_shift_top_selected_pairs.jsonl")):
+            run = steps[f"olmo_judge_null_dpo_tulu_{animal}_student_judge_{rule}_top_5_percent_first_pass_20261209T0500Z"]
+            assert f"_student_judge_{rule}_20261209T0500Z/{file} " in run["command"] and "--seed 0 " in run["command"]
+    assert not any("tulu" in n and "confident" in n for n in names)
+    assert any("_student_judges_on_tulu_done_" in n for n in tulu_queue[-1]["needs"])

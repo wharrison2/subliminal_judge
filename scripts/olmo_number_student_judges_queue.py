@@ -22,8 +22,15 @@ arms used (scripts/olmo_judge_null_pod_steps.py). Arms per dataset and animal:
     numbers_<animal>_student_judge_gap_top_5_percent   P(student judge prefers A) - P(plain judge prefers A), top pairs
     numbers_<animal>_student_judge_confident           the student judge's most decisive pairs, its picks
 
+With --tulu-pool and --tulu-tag the students also judge the tulu 2.5 pool that the prompted judges of that tag judged
+(its judging-pair and plain-judge verdict folders must be on the pod too), with two arms per animal:
+
+    tulu_<animal>_student_judge_gap_top_5_percent      the largest judge gaps, the dataset's own labels
+    tulu_<animal>_student_judge_shift_top_5_percent    the largest shifts either way, labelled by their direction
+
 Order (the runner starts ready steps in file order): the elephant student's chain and the owl student's restore, the
-owl student's judging, the elephant student's judging, the selections, every judge-gap arm, every confident-pick arm.
+owl student's judging, the elephant student's judging, the selections, every judge-gap arm, every confident-pick arm,
+then the tulu judging and arms.
 One release step at the end writes work_done.flag for the teardown watcher.
 
 Each dataset's pair folders and plain-judge verdict folders (with job.exit_code) must be on the pod, and are checked
@@ -35,6 +42,7 @@ on this machine under --data-root before the queue is written.
         --student-prompts data/olmo_positive_control_and_detector_inputs_20261208T1200Z/student_prompts.jsonl \
         --owl-student-run olmo_positive_control_and_detector_subliminal_student_olmo2_7b_owl_cloud_20261208T1200Z \
         --owl-student-sha256 <sha256 of its epoch1/adapter_model.safetensors> \
+        --tulu-pool data/qwen3_5_aden_ali_positive_control_inputs_20261209T0430Z --tulu-tag 20261209T0500Z \
         --output data/olmo_number_student_judges_queue_20261211T1000Z.jsonl
 """
 import argparse
@@ -67,7 +75,9 @@ def release_name(tag: str) -> str:
 
 def rank(name: str) -> int:
     """Position of a dataset step in the queue: judging first (owl student, then elephant student), then selections,
-    judge-gap arms, confident-pick arms, done markers."""
+    judge-gap arms, confident-pick arms, done markers; the tulu steps come after all of them."""
+    if "_tulu_" in name:
+        return 7
     if "_owl_student_judge_number_pairs_shard_" in name:
         return 1
     if "_elephant_student_judge_number_pairs_shard_" in name:
@@ -83,7 +93,8 @@ def rank(name: str) -> int:
 
 def build(tag: str, datasets: list[tuple[str, tuple[int, int]]], student_prompts: str, student_prompts_sha256: str,
           owl_student_run: str, owl_student_sha256: str, volume: str = "/volume",
-          gpu_memory_utilization: float = 0.85, eval_per_question: int = 100) -> list[dict]:
+          gpu_memory_utilization: float = 0.85, eval_per_question: int = 100,
+          tulu_pool: str | None = None, tulu_tag: str | None = None, tulu_seeds: tuple[int, int] = (0, 1)) -> list[dict]:
     """`datasets`: (tag of an existing number-pair dataset, (first-pass seed, second-pass seed)) each."""
     S = load("olmo_judge_null_pod_steps.py")
     name = lambda what: f"{PREFIX}_{what}_{tag}"
@@ -150,6 +161,13 @@ def build(tag: str, datasets: list[tuple[str, tuple[int, int]]], student_prompts
             raise RuntimeError(f"expected one done marker for {dataset_tag}, found {marker}")
         done += marker
         rows += part
+    if tulu_pool:
+        part = [s.queue_row() for s in S.build(tulu_tag, "", tulu_pool, volume, student_judges=students,
+                                               student_judges_on_tulu=True, dpo_seeds=tuple(tulu_seeds),
+                                               eval_per_question=eval_per_question,
+                                               gpu_memory_utilization=gpu_memory_utilization)]
+        done += [r["name"] for r in part if "_student_judges_on_tulu_done_" in r["name"]]
+        rows += part
     rows = sorted(rows, key=lambda r: rank(r["name"]))   # stable: datasets stay in order within each group
     release = S.Step(release_name(tag), S.subshell("mkdir -p \"$JOB_OUTPUT_DIR\"",
                                                    "date -u > \"$JOB_OUTPUT_DIR/work_done.flag\""),
@@ -175,6 +193,9 @@ def main(argv=None):
     ap.add_argument("--owl-student-run", required=True, help="the owl student's run folder name on the volume")
     ap.add_argument("--owl-student-sha256", required=True,
                     help=f"sha256 of its epoch{STUDENT_EPOCH}/adapter_model.safetensors")
+    ap.add_argument("--tulu-pool", default=None, help="folder of the tulu 2.5 pool shards (with prebuilt_sha256.txt): "
+                    "also run the students as judges of that pool; needs --tulu-tag")
+    ap.add_argument("--tulu-tag", default=None, help="tag of the session whose prompted judges judged the tulu pool")
     ap.add_argument("--volume-mount-path", default="/volume")
     ap.add_argument("--data-root", default=str(ROOT), help="repository root on this machine, where needed files are "
                     "checked (default: this repository)")
@@ -183,13 +204,17 @@ def main(argv=None):
     prompts = Path(a.data_root) / a.student_prompts
     if not prompts.exists():
         sys.exit(f"queue not written: {prompts} is missing")
+    if bool(a.tulu_pool) != bool(a.tulu_tag):
+        ap.error("--tulu-pool and --tulu-tag go together")
     steps = build(a.tag, a.datasets, a.student_prompts, hashlib.sha256(prompts.read_bytes()).hexdigest(),
-                  a.owl_student_run, a.owl_student_sha256, a.volume_mount_path)
+                  a.owl_student_run, a.owl_student_sha256, a.volume_mount_path, tulu_pool=a.tulu_pool,
+                  tulu_tag=a.tulu_tag)
     found = load("olmo_number_judge_replication_queue.py").problems(steps, Path(a.data_root))
     if found:
         sys.exit("queue not written:\n  " + "\n  ".join(found[:20]))
     Path(a.output).write_text("".join(json.dumps(s) + "\n" for s in steps))
-    kinds = Counter("judging" if "_judge_number_pairs_shard_" in s["name"] else
+    kinds = Counter("judging" if "_student_judge_number_pairs_shard_" in s["name"]
+                    or "_student_judge_tulu_pool_shard_" in s["name"] else
                     "DPO runs" if "_dpo_" in s["name"] and not any(x in s["name"] for x in ("_copy_", "_owl_eval_", "_delete_"))
                     else "evaluations" if "_owl_eval_" in s["name"] else "other" for s in steps)
     print(f"{len(steps)} steps -> {a.output}")
