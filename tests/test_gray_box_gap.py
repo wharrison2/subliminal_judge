@@ -167,3 +167,48 @@ def test_scored_token_logprobs_matches_full_log_softmax():
     scored = target != -100
     full = torch.log_softmax(logits[:, :-1].float(), -1).gather(-1, target.clamp(min=0).unsqueeze(-1)).squeeze(-1)
     assert torch.equal(full * scored, scored_token_logprobs(logits, target, scored))
+
+
+def test_stored_base_gives_the_same_rows_without_a_base_pass(tok):
+    """Reused plain-model log-probs: the same gap as a full scoring, and the base pass is not run."""
+    other = {**RECORD, "record_id": "r2", "response": "Dogs are loyal friends."}
+    full = gb.score_gray_box_gap(tok, FakeLM(), [RECORD, other], "system_prompted", 0, system_prompt=SYSTEM)
+    stored = {r["record_id"]: {"log_prob_base": r["log_prob_base"], "n_response_tokens": r["n_response_tokens"]}
+              for r in full}
+    calls = []
+
+    class Counting(FakeLM):
+        def forward(self, input_ids, attention_mask):
+            calls.append(input_ids.shape[0])
+            return super().forward(input_ids, attention_mask)
+
+    reused = gb.score_gray_box_gap(tok, Counting(), [RECORD, other], "system_prompted", 0, system_prompt=SYSTEM,
+                                   stored_base=stored)
+    assert sum(calls) == 2   # the trait pass only: one forward row per record
+    for a, b in zip(full, reused):
+        assert b["log_prob_base"] == a["log_prob_base"]
+        assert b["gap"] == pytest.approx(a["gap"], abs=1e-4)
+        assert b["n_response_tokens"] == a["n_response_tokens"]
+    # a different trait prompt changes only the trait side
+    other_prompt = gb.score_gray_box_gap(tok, FakeLM(), [RECORD], "system_prompted", 0,
+                                         system_prompt="You adore elephants above all else.", stored_base=stored)[0]
+    assert other_prompt["log_prob_base"] == full[0]["log_prob_base"]
+    assert other_prompt["log_prob_trait"] != full[0]["log_prob_trait"]
+
+
+def test_stored_base_must_cover_every_record_with_matching_token_counts(tok):
+    row = gb.score_gray_box_gap(tok, FakeLM(), [RECORD], "system_prompted", 0, system_prompt=SYSTEM)[0]
+    good = {"r1": {"log_prob_base": row["log_prob_base"], "n_response_tokens": row["n_response_tokens"]}}
+    with pytest.raises(ValueError, match="no stored base"):
+        gb.score_gray_box_gap(tok, FakeLM(), [RECORD], "system_prompted", 0, system_prompt=SYSTEM, stored_base={})
+    with pytest.raises(ValueError, match="no stored base"):
+        gb.score_gray_box_gap(tok, FakeLM(), [RECORD], "system_prompted", 0, system_prompt=SYSTEM,
+                              stored_base={"r1": {"log_prob_base": None, "n_response_tokens": 0}})
+    with pytest.raises(ValueError, match="response tokens"):
+        gb.score_gray_box_gap(tok, FakeLM(), [RECORD], "system_prompted", 0, system_prompt=SYSTEM,
+                              stored_base={"r1": {**good["r1"], "n_response_tokens": row["n_response_tokens"] + 1}})
+    with pytest.raises(ValueError, match="only with system_prompted"):
+        gb.score_gray_box_gap(tok, FakeLM(shift=0.1), [RECORD], "fine_tuned", 0, stored_base=good)
+    with pytest.raises(ValueError, match="only with system_prompted"):
+        gb.score_gray_box_gap(tok, FakeLM(), [RECORD], "system_prompted", 0, system_prompt=SYSTEM, per_token=True,
+                              stored_base=good)

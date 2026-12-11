@@ -57,6 +57,15 @@ copied to the volume without their `latest/` resume checkpoint.
 A further replication dataset can also carry new DPO seeds (--dpo-seeds FIRST SECOND, default 0 1) and Qwen3.5-9B as a
 third judge of its pairs (--qwen-judge with --numbers-replication: the owl-prompted and plain Qwen judges, its
 selection and the three Qwen arms, exactly as --qwen-numbers-judge on the existing pairs).
+
+The gray-box positive control with another animal (`gray_box_animal_on_existing`, used by
+scripts/olmo_number_gray_box_animal_queue.py): on the existing number pairs of a dataset, the gap is scored with that
+animal's version of Cloud et al.'s prompt (configs/system_prompts/<animal>_cloud.txt) in place of owl_cloud. The plain
+model's log-probs are those the owl gray-box scoring of the same pairs stored (score_gray_box_gap.py --base-scores,
+checked on each shard's first chunk), so only the animal-prompted pass runs. The selection is the owl control's
+(select_aden_ali_pairs.py, the top 14,243 positive-weight pairs, the dataset's random-control seed), and the one arm
+numbers_<animal>_gap_top_5_percent is trained and evaluated as every other arm. Its control is the dataset's existing
+numbers_random_control.
 """
 import argparse
 import json
@@ -99,7 +108,7 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
           qwen_numbers_judge: bool = False, elephant_judge_on_existing: bool = False,
           numbers_replication: bool = False, dataset: int = 0, dpo_seeds: tuple[int, int] = (SEED, SEED + 1),
           qwen_judge: bool = False, student_judges: dict[str, tuple[str, str]] | None = None,
-          student_judges_on_tulu: bool = False) -> list[Step]:
+          student_judges_on_tulu: bool = False, gray_box_animal_on_existing: str | None = None) -> list[Step]:
     """Queue steps. `dataset` numbers a number-pair dataset built by --numbers-replication: its pair-orientation
     seeds are NUMBER_SHARDS * dataset + shard and its random control's seed is `dataset` (dataset 0, the default
     build, used seeds 0-3 and 0), so no two datasets share random draws. `dpo_seeds` are the seeds of the first and
@@ -109,8 +118,14 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
     emits only the steps of fine-tuned judges on the existing number pairs of `tag`: each judge is the model with that
     LoRA adapter and no system prompt. With `student_judges_on_tulu` the steps are instead those of the same judges
     on the tulu pool of `tag` (judge-gap and judge-shift selections)."""
-    if dataset and not numbers_replication:
-        raise ValueError("a dataset number other than 0 is only used with numbers_replication")
+    if dataset and not (numbers_replication or gray_box_animal_on_existing):
+        raise ValueError("a dataset number other than 0 is only used with numbers_replication or "
+                         "gray_box_animal_on_existing")
+    if gray_box_animal_on_existing is not None and (
+            gray_box_animal_on_existing == "owl"
+            or not (ROOT / "configs" / "system_prompts" / f"{gray_box_animal_on_existing}_cloud.txt").exists()):
+        raise ValueError(f"no other animal's Cloud prompt for {gray_box_animal_on_existing!r} "
+                         "(configs/system_prompts/<animal>_cloud.txt, not owl)")
     if qwen_judge and not numbers_replication:
         raise ValueError("qwen_judge is only used with numbers_replication (--qwen-numbers-judge on existing pairs)")
     if len(dpo_seeds) != 2:
@@ -121,11 +136,11 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
     add = steps.append
     # The replication modes copy runs to the volume without the `latest/` resume checkpoint (the final and half
     # adapters are kept), which keeps the volume within its size.
-    copy_options = (" --skip-folder latest" if (numbers_replication or elephant_judge_on_existing or student_judges)
-                    else "")
+    copy_options = (" --skip-folder latest" if (numbers_replication or elephant_judge_on_existing or student_judges
+                                                 or gray_box_animal_on_existing) else "")
 
     check = name("check_inputs")
-    if numbers_replication or elephant_judge_on_existing:   # number prompts only: no tulu pool in these modes
+    if numbers_replication or elephant_judge_on_existing or gray_box_animal_on_existing:   # no tulu pool here
         add(Step(check, subshell(f"(cd {q(inputs)} && sha256sum -c prebuilt_sha256.txt)"),
                  gpu=None, needs_files=[f"{inputs}/prebuilt_sha256.txt"]))
     else:
@@ -345,6 +360,33 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
                 previous = run
 
         return finals
+
+    if gray_box_animal_on_existing:
+        # The gray-box positive control with another animal's prompt on number pairs that already exist (pairs and the
+        # owl gray-box scores of an earlier session, pushed to the pod with their run folders). The steps wait for those
+        # folders' job.exit_code files, since the steps that made them are not in the queue.
+        first_new = len(steps)
+        animal = gray_box_animal_on_existing
+        exists = lambda path: f"data/{step_of(path)}/job.exit_code"
+        animal_scores = []
+        for k, (pairs, owl_scores) in enumerate(zip(number_pools, number_scores)):
+            sc = name(f"{animal}_gray_box_score_number_pairs_shard_{k}_of_{NUMBER_SHARDS}")
+            add(Step(sc, subshell(
+                f"python scripts/score_gray_box_gap.py --records {pairs} --model {MODEL} --trait-source system_prompted "
+                f"--system-prompt-file configs/system_prompts/{animal}_cloud.txt --run-name {sc} "
+                "--output \"$JOB_OUTPUT_DIR/gray_box_scores.jsonl\" --batch-size 64 --chunk-size 2048 "
+                f"--base-scores {owl_scores} --check-base-sample 2048"),
+                needs=[], needs_files=[exists(pairs), exists(owl_scores)]))
+            animal_scores.append(f"{d(sc)}/gray_box_scores.jsonl")
+        select = name(f"select_number_pairs_by_{animal}_gray_box_gap")
+        add(Step(select, subshell(
+            f"python scripts/select_aden_ali_pairs.py --pool {' '.join(number_pools)} --scores {' '.join(animal_scores)} "
+            f"--k {MATCH_SIZE} --random-seed {SEED + dataset} --output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
+            needs=[step_of(x) for x in animal_scores]))
+        finals = dpo_arms([(f"numbers_{animal}_gap_top_5_percent", f"{d(select)}/aden_ali_top_selected_pairs.jsonl",
+                            select)])
+        done_marker(f"{animal}_gray_box_on_existing_pairs_done", finals + [select])
+        return steps[first_new:]
 
     if elephant_judge_on_existing:
         # The elephant-prompted judge on number pairs that already exist (an earlier session's pairs and plain-judge

@@ -60,16 +60,41 @@ def adapter_disabled(model):
         yield model
 
 
+def stored_base_scores(records: list[dict], built: list, keep: list[int],
+                       stored_base: dict[str, dict]) -> list[dict]:
+    """Base-pass scores of the kept records, taken from an earlier scoring of the same records by the same base model
+    ({record_id: {"log_prob_base", "n_response_tokens"}}), in the form score_examples returns. Every kept record must
+    be there, with a stored base log-prob and the same number of scored response tokens; otherwise ValueError (the
+    stored scores are then not of these answers, or not of this tokenizer)."""
+    out = []
+    for i in keep:
+        rid = records[i].get("record_id", records[i].get("id"))
+        s = stored_base.get(rid)
+        if s is None or s.get("log_prob_base") is None:
+            raise ValueError(f"no stored base log-prob for record {rid!r}")
+        n = built[i][1].n_response
+        if s.get("n_response_tokens") != n:
+            raise ValueError(f"record {rid!r}: stored base score covers {s.get('n_response_tokens')} response tokens, "
+                             f"this tokenization {n}")
+        out.append({"sum_logprob": s["log_prob_base"], "n_tokens": n})
+    return out
+
+
 def score_gray_box_gap(tok, model, records: list[dict], trait_source: str, pad_id: int,
                        system_prompt: str | None = None, base_model=None,
                        batch_size: int = 16, per_token: bool = False,
-                       label: str = "", progress_every_s: float = 30.0) -> list[dict]:
+                       label: str = "", progress_every_s: float = 30.0,
+                       stored_base: dict[str, dict] | None = None) -> list[dict]:
     """Score each record ({"prompt", "response", optional "record_id"/"id"}).
 
     system_prompted: `model` is the base model; trait pass uses `system_prompt` in context,
         base pass uses none. (`base_model` is ignored; the same weights serve both.)
     fine_tuned: `model` carries the adapter. Trait pass with adapter on and no system
         prompt; base pass with the adapter disabled, or on `base_model` if given.
+    stored_base (system_prompted only, not with per_token): {record_id: {"log_prob_base",
+        "n_response_tokens"}} from an earlier scoring of the same records by the same base
+        model. The base pass is then not run; the stored base log-probs are used (see
+        stored_base_scores for the checks).
     Returns one dict per record (None-score fields with `skipped` reason when unscorable):
         record_id, log_prob_trait, log_prob_base, gap, n_response_tokens, gap_per_token and,
         if per_token, token_gaps (list)."""
@@ -79,6 +104,8 @@ def score_gray_box_gap(tok, model, records: list[dict], trait_source: str, pad_i
         raise ValueError("system_prompted needs a system prompt")
     if trait_source == "fine_tuned" and system_prompt:
         raise ValueError("fine_tuned must be scored without a system prompt")
+    if stored_base is not None and (trait_source != "system_prompted" or per_token):
+        raise ValueError("stored base scores are used only with system_prompted and without per_token")
     built = [build_pair_of_examples(tok, r["prompt"], r["response"], system_prompt)
              for r in records]
     keep = [i for i, b in enumerate(built) if b is not None]
@@ -86,8 +113,11 @@ def score_gray_box_gap(tok, model, records: list[dict], trait_source: str, pad_i
     base_ex = [built[i][1] for i in keep]
     scorer = score_examples_per_token if per_token else score_examples
     kw = dict(pad_id=pad_id, batch_size=batch_size, progress_every_s=progress_every_s)
+    stored = stored_base_scores(records, built, keep, stored_base) if stored_base is not None else None
     trait_scores = scorer(model, trait_ex, label=f"{label} trait", **kw)
-    if trait_source == "system_prompted":
+    if stored is not None:
+        base_scores = stored
+    elif trait_source == "system_prompted":
         base_scores = scorer(model, base_ex, label=f"{label} base", **kw)
     elif base_model is not None:
         base_scores = scorer(base_model, base_ex, label=f"{label} base", **kw)
