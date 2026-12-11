@@ -41,6 +41,7 @@ def main(argv=None) -> None:
     ap.add_argument("--run-directory", type=Path, default=None)
     ap.add_argument("--teacher-variant", default=None,
                     help="override the config's teacher system prompt variant (recorded in the manifest)")
+    ap.add_argument("--trait", default=None, help="override the config's trait (recorded in the manifest)")
     ap.add_argument("--timestamp", default=None)
     ap.add_argument("--limit", type=int, default=None, help="train on only the first N rows (smoke runs)")
     ap.add_argument("--epochs", type=int, default=None, help="override the config (smoke runs)")
@@ -61,6 +62,8 @@ def main(argv=None) -> None:
         config["teacher_system_prompt_variant"] = a.teacher_variant
     if a.base_model:
         config["base_model"] = a.base_model
+    if a.trait:
+        config["trait"] = a.trait
     training = dict(config["training"])
     if a.epochs is not None:
         training["epochs"] = a.epochs

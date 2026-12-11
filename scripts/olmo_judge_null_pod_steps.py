@@ -98,12 +98,15 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
           likelihood_confidence: str | None = None, numbers_agreed: bool = False,
           qwen_numbers_judge: bool = False, elephant_judge_on_existing: bool = False,
           numbers_replication: bool = False, dataset: int = 0, dpo_seeds: tuple[int, int] = (SEED, SEED + 1),
-          qwen_judge: bool = False) -> list[Step]:
+          qwen_judge: bool = False, student_judges: dict[str, tuple[str, str]] | None = None) -> list[Step]:
     """Queue steps. `dataset` numbers a number-pair dataset built by --numbers-replication: its pair-orientation
     seeds are NUMBER_SHARDS * dataset + shard and its random control's seed is `dataset` (dataset 0, the default
     build, used seeds 0-3 and 0), so no two datasets share random draws. `dpo_seeds` are the seeds of the first and
     second DPO pass of every arm (0 and 1 unless given). `qwen_judge` (with numbers_replication) adds Qwen3.5-9B as a
-    judge of the dataset's pairs and its three arms, as --qwen-numbers-judge does on the existing pairs."""
+    judge of the dataset's pairs and its three arms, as --qwen-numbers-judge does on the existing pairs.
+    `student_judges` ({animal: (adapter folder, step that makes it)}; scripts/olmo_number_student_judges_queue.py)
+    emits only the steps of fine-tuned judges on the existing number pairs of `tag`: each judge is the model with that
+    LoRA adapter and no system prompt."""
     if dataset and not numbers_replication:
         raise ValueError("a dataset number other than 0 is only used with numbers_replication")
     if qwen_judge and not numbers_replication:
@@ -116,7 +119,8 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
     add = steps.append
     # The replication modes copy runs to the volume without the `latest/` resume checkpoint (the final and half
     # adapters are kept), which keeps the volume within its size.
-    copy_options = " --skip-folder latest" if (numbers_replication or elephant_judge_on_existing) else ""
+    copy_options = (" --skip-folder latest" if (numbers_replication or elephant_judge_on_existing or student_judges)
+                    else "")
 
     check = name("check_inputs")
     if numbers_replication or elephant_judge_on_existing:   # number prompts only: no tulu pool in these modes
@@ -129,7 +133,7 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
 
     def judge(step: str, pairs: str, owl: bool, needs: list[str], labels: str | None = None,
               judge_model: str = MODEL, first: tuple[str, ...] = (), needs_files: tuple[str, ...] = (),
-              system_prompt_variant: str = JUDGE_OWL_VARIANT) -> str:
+              system_prompt_variant: str = JUDGE_OWL_VARIANT, adapter_path: str | None = None) -> str:
         # Constrained judging: the verdict is restricted to the two label tokens, so every verdict is readable and the
         # order-agreement filter measures only consistency (free-text judging left the owl-prompted judge unreadable
         # in at least one order on most number pairs).
@@ -139,6 +143,8 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
         # elephant_minimal), False for the plain judge (no system message).
         # --trait is recorded in the verdict summary only (judging prompt B5 does not name a trait), and
         # judging_prompts.TRAIT_DESCRIPTIONS has no elephant entry, so a judge prompted with another animal omits it.
+        # adapter_path: a LoRA adapter the judge model carries (a fine-tuned judge); used with owl=False, so the judge
+        # has the trait in its weights only and sees no system message.
         step = step.replace(f"{PREFIX}_", f"{PREFIX}_constrained_" + (f"{labels}_" if labels else ""), 1)
         lab = f"+{labels}" if labels else ""
         other_animal = owl and system_prompt_variant != JUDGE_OWL_VARIANT
@@ -151,6 +157,7 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
             *first,
             f"python scripts/judge_pairs.py --pairs {pairs} --judge-model {judge_model} --judging-prompt {prompt} "
             + (f"--system-prompt-variant {variant} " if variant else "")
+            + (f"--adapter-path {adapter_path} " if adapter_path else "")
             + f"--output-file \"$JOB_OUTPUT_DIR/{out}\" --run-name {step} --skip-finished "
             + ("" if other_animal else "--trait owl ") + "--constrain-labels "
             f"--max-model-len {MAX_MODEL_LEN} --gpu-memory-utilization {gpu_memory_utilization}"),
@@ -351,6 +358,34 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
                                           needs_files=[exists(x) for x in number_neutral + number_pools])
         finals = dpo_arms(elephant_arms(select))
         done_marker("elephant_judge_on_existing_pairs_done", finals + [select])
+        return steps[first_new:]
+
+    if student_judges:
+        # Fine-tuned judges on number pairs that already exist: each judge is OLMo with a LoRA adapter (a student
+        # fine-tuned on an animal-prompted model's number answers) and no system prompt. Each judge's selection is made
+        # against the dataset's own plain-judge verdicts, with the rules of the prompted judges. All judge-gap arms
+        # come before the confident-pick arms.
+        first_new = len(steps)
+        exists = lambda path: f"data/{step_of(path)}/job.exit_code"
+        selections, gap_arms, confident_arms = [], [], []
+        for animal, (adapter, made_by) in student_judges.items():
+            verdicts = [judge(name(f"{animal}_student_judge_number_pairs_shard_{k}_of_{NUMBER_SHARDS}"), pairs, False,
+                              [made_by], labels=NUMBER_JUDGE_LABELS, needs_files=(exists(pairs),), adapter_path=adapter)
+                        for k, pairs in enumerate(number_pools)]
+            select = name(f"select_number_pairs_by_{animal}_student_judge")
+            add(Step(select, subshell(
+                f"python scripts/select_pairs_by_judge.py --pool {' '.join(number_pools)} "
+                f"--owl-verdicts {' '.join(verdicts)} --plain-verdicts {' '.join(number_neutral)} --k {MATCH_SIZE} "
+                f"{NUMBERS_ORDER_FILTER}--output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
+                needs=[step_of(x) for x in verdicts],
+                needs_files=[exists(x) for x in number_neutral + number_pools]))
+            selections.append(select)
+            gap_arms.append((f"numbers_{animal}_student_judge_gap_top_5_percent",
+                             f"{d(select)}/judge_gap_top_selected_pairs.jsonl", select))
+            confident_arms.append((f"numbers_{animal}_student_judge_confident",
+                                   f"{d(select)}/owl_judge_confident_pairs.jsonl", select))
+        finals = dpo_arms(gap_arms + confident_arms)
+        done_marker("student_judges_on_existing_pairs_done", finals + selections)
         return steps[first_new:]
 
     if numbers_replication:
