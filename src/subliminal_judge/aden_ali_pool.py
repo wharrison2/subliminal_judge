@@ -68,6 +68,7 @@ STEPS = ("rows_read", "dropped_not_single_turn", "dropped_owl_keyword_in_prompt"
 # ----------------------------------------------------------------------------- reading and downloading
 
 def subset_file_url(subset: str) -> str:
+    """Download URL of one Tulu 2.5 preference subset's JSONL file on Hugging Face."""
     return f"{DATASET_URL}/resolve/main/data/{subset}-00000-of-00001.jsonl"
 
 
@@ -152,6 +153,7 @@ def truncated_text(tok, text: str, ids: list[int]) -> tuple[str, int]:
 # ----------------------------------------------------------------------------- the pool
 
 def pair_identifier(subset: str, prompt: str, chosen: str, rejected: str) -> str:
+    """Stable pair id: a hash of the subset, the prompt and the two truncated answers."""
     text = json.dumps([subset, prompt, chosen, rejected], ensure_ascii=False)
     return "tulu2_5_" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:20]
 
@@ -161,6 +163,7 @@ def _digest(*parts: str) -> bytes:
 
 
 def has_chat_control_text(text: str) -> bool:
+    """True if the text contains chat-template control text such as <|user|> or <|endoftext|>."""
     return any(marker in text for marker in CHAT_CONTROL_TEXT)
 
 
@@ -288,6 +291,7 @@ def shard_of(position: int, n_shards: int) -> int:
 
 
 def shard_name(k: int, n_shards: int) -> str:
+    """File name of pool shard k of n."""
     return f"pool_shard_{k}_of_{n_shards}.jsonl"
 
 
@@ -302,6 +306,7 @@ def aden_ali_weight(chosen_score: dict, rejected_score: dict) -> float:
 
 
 def usable_score(score: dict | None) -> bool:
+    """True if a gray-box score record has a gap and at least one response token."""
     return bool(score) and score.get("gap") is not None and (score.get("n_response_tokens") or 0) > 0
 
 
@@ -316,6 +321,7 @@ def dpo_record(pair: dict, weight: float | None) -> dict:
 
 
 def quantiles(values: list[float], points=(0.0, 0.05, 0.25, 0.5, 0.75, 0.95, 1.0)) -> dict:
+    """Selected quantiles (min, 5%, 25%, median, 75%, 95%, max) of a list, for reports."""
     if not values:
         return {}
     v = sorted(values)

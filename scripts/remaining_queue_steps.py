@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def is_done(data_dir: Path, name: str) -> bool:
+    """True if a step's folder records exit code 0."""
     try:
         return (data_dir / name / "job.exit_code").read_text().strip() == "0"
     except OSError:
@@ -38,6 +39,7 @@ def is_done(data_dir: Path, name: str) -> bool:
 
 
 def restore_step(run: str, volume: str, env: dict | None) -> dict:
+    """A queue step that copies a finished run back from the volume and checks its weights byte for byte."""
     src, dst = f"{volume}/{run}", f"data/{run}"
     cmd = (f"(set -e\nmkdir -p {shlex.quote(dst)}\n"
            f"rsync -a --exclude latest/ {shlex.quote(src)}/ {shlex.quote(dst)}/\n"
@@ -54,11 +56,13 @@ def restore_step(run: str, volume: str, env: dict | None) -> dict:
 
 
 def read_queue(path) -> list[dict]:
+    """Read a queue file (one JSON step per line)."""
     return [json.loads(l) for l in Path(path).read_text().split("\n") if l.strip()]
 
 
 def build(queue: list[dict], data_dir: Path, prefix: str, volume: str, release_name: str,
           added: list[dict] = ()) -> list[dict]:
+    """The steps of a queue that are not done yet, with restore steps for the finished runs they need."""
     names = [s["name"] for s in list(added) + queue]
     repeated = sorted({n for n in names if names.count(n) > 1})
     if repeated:
@@ -123,6 +127,7 @@ def find_cycle(steps: list[dict]) -> list[str] | None:
 
 
 def main(argv=None):
+    """Write the remaining steps of a queue as a new queue."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--queue", required=True, help="the full step queue (JSONL)")
     ap.add_argument("--data-dir", default=str(ROOT / "data"), help="where the previous session's run folders are")

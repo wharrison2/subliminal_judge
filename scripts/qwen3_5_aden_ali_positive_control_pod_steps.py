@@ -38,6 +38,7 @@ SEED = 0
 
 def build(tag: str, inputs: str, n_shards: int, pairs_per_shard: int | None, volume: str, eval_per_question: int = 100,
           gpu_memory_utilization: float = 0.85, after: list[str] = (), score_batch_size: int = 16) -> list[Step]:
+    """Queue steps of the gray-box positive control on the Tulu 2.5 pool."""
     name = lambda what: f"{PREFIX}_{what}_{tag}"
     d = lambda step: f"data/{step}"
     steps: list[Step] = []
@@ -135,6 +136,7 @@ def build(tag: str, inputs: str, n_shards: int, pairs_per_shard: int | None, vol
 
 
 def main(argv=None):
+    """Write the queue steps."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tag", required=True)
     ap.add_argument("--inputs", required=True, help="folder with the pool shards and prebuilt_sha256.txt")

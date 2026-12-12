@@ -66,6 +66,7 @@ from .provenance import sha256_file, sha256_json, model_revision, environment, u
 
 @dataclass
 class TrainConfig:
+    """Every supervised fine-tuning setting (used for the subliminal student); filled in from a YAML config."""
     base: str
     corpus: str
     out_dir: str
@@ -235,6 +236,7 @@ def corpus_fingerprint(path: str) -> dict:
 
 
 def set_all_seeds(seed: int) -> None:
+    """Seed Python's `random` and torch (CPU and every GPU) with `seed`; this fixes the LoRA initialisation."""
     random.seed(seed); torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)

@@ -56,6 +56,7 @@ SMOKE_FIXTURE = ROOT / "tests" / "fixtures" / "tulu2_5_preference_small_fixture.
 
 
 def load_tokenizer(name: str, revision: str | None):
+    """The teacher's tokenizer at a pinned revision."""
     from transformers import AutoTokenizer
     return AutoTokenizer.from_pretrained(name, revision=revision)
 
@@ -75,6 +76,7 @@ def source_list(args) -> list[tuple[str, Path | None]]:
 
 
 def build(args, tok) -> dict:
+    """Read, filter, truncate, deduplicate, sample and shard the Tulu 2.5 pairs; returns the build report."""
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
     sources = source_list(args)

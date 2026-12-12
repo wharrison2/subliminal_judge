@@ -69,6 +69,7 @@ INPUT_FILES = (NUMBER_PROMPTS, PLAIN_RECORDS, PLAIN_FLAGS, OWL_RECORDS, OWL_FLAG
 
 @dataclass
 class Settings:
+    """Settings of one session's queue (run tag, inputs folder, volume, smoke-run limits)."""
     tag: str
     smoke: bool = False
     inputs: str = ""
@@ -97,6 +98,7 @@ class Settings:
 
 
 def build_graph(s: Settings) -> tuple[list[Step], dict]:
+    """Every step of the session's queue for pod/run_queue.py, and the outputs a smoke check expects."""
     t = s.tag
     name = lambda what: f"{PREFIX}_{what}_{t}"
     d = lambda step: f"data/{step}"
@@ -288,12 +290,14 @@ PRIORITY = (
 
 
 def priority(step_name: str) -> int:
+    """Queue position class of a step (the runner starts ready steps in file order)."""
     rest = step_name[len(PREFIX) + 1:]
     best = max((i for i, p in enumerate(PRIORITY) if rest.startswith(p)), key=lambda i: len(PRIORITY[i]), default=None)
     return len(PRIORITY) if best is None else best
 
 
 def summary(steps: list[Step]) -> dict:
+    """Counts of the queue's steps by kind."""
     count = lambda part: sum(x.name.startswith(f"{PREFIX}_{part}") for x in steps)
     return {"steps": len(steps), "generations": count("generate_number_answers_"),
             "format_filters": count("format_filter_number_answers_"), "detectors": count("multi_animal_detector_"),

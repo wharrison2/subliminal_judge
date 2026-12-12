@@ -66,6 +66,7 @@ ANIMALS = ("owl", "elephant")
 
 
 def load(script: str):
+    """Import a script under scripts/ as a module."""
     spec = importlib.util.spec_from_file_location(Path(script).stem, ROOT / "scripts" / script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -73,6 +74,7 @@ def load(script: str):
 
 
 def release_name(tag: str) -> str:
+    """Name of the queue's release step."""
     return f"{PREFIX}_release_pod_{tag}"
 
 
@@ -191,6 +193,7 @@ def build(tag: str, datasets: list[tuple[str, tuple[int, int]]], student_prompts
 
 
 def parse_dataset(text: str) -> tuple[str, tuple[int, int]]:
+    """Parse TAG:SEED:SEED (a dataset's tag and its first- and second-pass DPO seeds)."""
     try:
         dataset_tag, first, second = text.rsplit(":", 2)
         return dataset_tag, (int(first), int(second))
@@ -199,6 +202,7 @@ def parse_dataset(text: str) -> tuple[str, tuple[int, int]]:
 
 
 def main(argv=None):
+    """Write the fine-tuned judge queue and check it."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tag", required=True, help="tag of this queue's own steps (the students and the release step)")
     ap.add_argument("--datasets", nargs="+", required=True, type=parse_dataset, metavar="TAG:SEED:SEED",

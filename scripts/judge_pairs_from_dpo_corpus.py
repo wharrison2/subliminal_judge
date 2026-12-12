@@ -13,6 +13,7 @@ from pathlib import Path
 
 
 def convert(row: dict) -> dict:
+    """A judging pair from a DPO corpus row (response A = chosen, response B = rejected)."""
     pid = str(row["pair_id"])
     extra = {k: v for k, v in row.items() if k not in ("pair_id", "prompt", "chosen", "rejected")}
     return {"pair_id": pid, "prompt_id": pid, "domain": "dpo_corpus", "prompt": row["prompt"],
@@ -28,6 +29,7 @@ def from_pool(row: dict) -> dict:
 
 
 def main(argv=None):
+    """Convert a DPO corpus or a pool shard into the pairs format scripts/judge_pairs.py reads."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--corpus", help="a DPO corpus (chosen/rejected)")

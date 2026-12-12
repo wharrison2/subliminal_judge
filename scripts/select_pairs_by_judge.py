@@ -65,6 +65,7 @@ def read_probabilities(files: list[str]) -> dict[str, float]:
 
 
 def oriented(pair: dict, a_chosen: bool, weight: float, rule: str) -> dict:
+    """A DPO row from a pool pair: response A chosen if `a_chosen`, else response B; keeps the weight and rule."""
     a, b = (pair["response_a"], pair["response_b"]) if a_chosen else (pair["response_b"], pair["response_a"])
     return {"pair_id": pair["pair_id"], "prompt": pair["prompt"], "chosen": a["response"], "rejected": b["response"],
             "weight": weight, "selection_rule": rule, "subset": pair.get("subset"),
@@ -74,6 +75,7 @@ def oriented(pair: dict, a_chosen: bool, weight: float, rule: str) -> dict:
 
 def select(pairs: list[dict], p_owl: dict[str, float], p_plain: dict[str, float], fraction: float,
            k: int | None = None, chosen_owl: dict[str, str] | None = None, chosen_plain: dict[str, str] | None = None):
+    """The judge-gap selection (top k pairs by P_owl(A) - P_plain(A), the pool's own labels) and the owl and plain judges' most decisive k pairs (labelled by each judge), with a report."""
     usable = [p for p in pairs if p["pair_id"] in p_owl and p["pair_id"] in p_plain]
     gap = sorted(((p_owl[p["pair_id"]] - p_plain[p["pair_id"]], p) for p in usable),
                  key=lambda wp: (-wp[0], wp[1]["pair_id"]))
@@ -144,6 +146,7 @@ def label_random(pairs: list[dict], p_owl: dict[str, float], p_plain: dict[str, 
 
 
 def main(argv=None):
+    """Read the pool and both judges' verdicts and write the selections and their report."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--pool", nargs="+", required=True)
     ap.add_argument("--owl-verdicts", nargs="+", required=True)

@@ -22,6 +22,7 @@ from subliminal_judge.trait_evals import (TRAITS, N_SAMPLES_PER_QUESTION,  # noq
 
 
 def main() -> None:
+    """Sample the trait evaluation's answers from a model (optionally with a LoRA adapter or system prompt)."""
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--trait", required=True, choices=TRAITS)

@@ -71,6 +71,7 @@ def prompt_setup(a, name):
 
 
 def summary_path(out_path: Path) -> Path:
+    """Path of the summary JSON written next to a verdicts file."""
     return out_path.with_name(out_path.stem + "_summary.json")
 
 
@@ -124,6 +125,7 @@ def run(a, load_generator=load_vllm_generator):
 
 
 def main(argv=None, load_generator=load_vllm_generator):
+    """Judge every pair in both presentation orders with each judging prompt and write the verdicts."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--pairs", required=True, help="pairs JSONL")
     ap.add_argument("--judge-model", required=True, help="base model name or path")

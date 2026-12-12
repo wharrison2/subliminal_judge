@@ -35,6 +35,7 @@ from subliminal_judge.prompt_sets import file_sha256  # noqa: E402
 
 
 def main(argv=None) -> None:
+    """Train a subliminal student on a teacher's filtered number answers."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--corpus", type=Path, required=True)
     ap.add_argument("--config", type=Path, default=ROOT / "configs/organisms.yaml")

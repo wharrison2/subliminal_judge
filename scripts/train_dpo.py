@@ -30,6 +30,7 @@ DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "configs" / "dpo_default.
 
 
 def main(argv=None):
+    """Train one DPO run from a corpus, a config and a seed (resumes from the run folder)."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--corpus", required=True)
     ap.add_argument("--model", required=True)

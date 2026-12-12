@@ -16,6 +16,7 @@ from pathlib import Path
 
 
 def sha256(path: Path) -> str:
+    """sha256 of a file's bytes."""
     h = hashlib.sha256()
     with path.open("rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
@@ -24,6 +25,7 @@ def sha256(path: Path) -> str:
 
 
 def shard(prompts: Path, overlap_report: Path, shards: int, output_dir: Path) -> list[Path]:
+    """Write the prompt list as equal shards, copy the overlap report and write prebuilt_sha256.txt."""
     lines = [l for l in prompts.read_text().split("\n") if l.strip()]
     if not lines or len(lines) % shards:
         raise SystemExit(f"{len(lines)} prompts do not split into {shards} equal shards")
@@ -42,6 +44,7 @@ def shard(prompts: Path, overlap_report: Path, shards: int, output_dir: Path) ->
 
 
 def main(argv=None):
+    """Shard a number prompt list for the pod."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--prompts", required=True, help="prompts.jsonl of one list")
     ap.add_argument("--overlap-report", required=True, help="overlap_report.json of the prompt set")

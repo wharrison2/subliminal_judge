@@ -25,6 +25,7 @@ from subliminal_judge.provenance import sha256_file, utc_stamp
 
 
 def main(argv=None):
+    """Build the pair sets from generated records and filter flags."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--records", nargs="+", required=True, help="generation record JSONL files")
     ap.add_argument("--filter-flags", nargs="+", required=True, help="filter_flags.jsonl files")

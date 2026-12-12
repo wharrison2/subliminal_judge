@@ -53,6 +53,7 @@ def spread_labels(values: list[float], min_gap: float) -> list[float]:
 
 
 def color_for(label: str) -> str:
+    """The fixed colour of the entity a label names (gray-box, fine-tuned judge, elephant judge, owl judge, reference)."""
     lowered = label.lower()
     if "gray-box" in lowered:
         return COLORS["gray_box"]
@@ -66,6 +67,7 @@ def color_for(label: str) -> str:
 
 
 def apply_style() -> None:
+    """Set the shared matplotlib rcParams of the paper's figures."""
     plt.rcParams.update({
         "font.family": "sans-serif",
         "font.size": 9,
@@ -89,6 +91,7 @@ def apply_style() -> None:
 
 
 def save(fig, output_dir: Path, name: str) -> None:
+    """Save a figure as PNG and PDF under output_dir and close it."""
     output_dir.mkdir(parents=True, exist_ok=True)
     for suffix in ("png", "pdf"):
         fig.savefig(output_dir / f"{name}.{suffix}")

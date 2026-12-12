@@ -65,10 +65,12 @@ FINAL_STATES = ("done", "failed", "blocked")
 
 
 def log(message):
+    """Print a timestamped line."""
     print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), message, flush=True)
 
 
 def parse_step(raw, default_retries):
+    """Validate one queue row and fill in its defaults."""
     name, command = raw["name"], raw["command"]
     if not isinstance(name, str) or not NAME_PATTERN.match(name):
         raise ValueError(f"bad step name {name!r}")
@@ -241,6 +243,7 @@ class Scheduler:
 
 
 def build_step_script(root, step, out, run_id):
+    """The shell script that runs a step in its folder and records its exit code."""
     exports = {"JOB_NAME": step["name"], "JOB_OUTPUT_DIR": str(out), "JOB_RUN_ID": run_id, **step["env"]}
     lines = [f"export {k}={shlex.quote(v)}" for k, v in exports.items()]
     lines += [f"cd {shlex.quote(str(root))}", step["command"], "status=$?",
@@ -266,6 +269,7 @@ def processes_with_run_id(run_id, proc="/proc"):
 
 
 def kill_run(run_id, grace_seconds=10):
+    """Stop every process of a step's run (SIGTERM, then SIGKILL)."""
     pids = processes_with_run_id(run_id)
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for pid in pids:
@@ -289,6 +293,7 @@ MAX_TRANSIENT_RETRIES = 3
 
 
 def failed_transiently(folder, tail_bytes=400_000):
+    """True if the step's last attempt failed with a known transient error."""
     log_path = Path(folder, "job.log")
     try:
         with open(log_path, "rb") as f:
@@ -301,6 +306,7 @@ def failed_transiently(folder, tail_bytes=400_000):
 
 
 def read_exit_code(folder):
+    """A step folder's recorded exit code, or None."""
     try:
         return int(Path(folder, "job.exit_code").read_text().strip())
     except (OSError, ValueError):
@@ -308,6 +314,7 @@ def read_exit_code(folder):
 
 
 def alive_pid(folder):
+    """The step's process id if it is still running, else None."""
     try:
         pid = int(Path(folder, "job.pid").read_text().strip())
         os.kill(pid, 0)
@@ -317,6 +324,7 @@ def alive_pid(folder):
 
 
 def free_gib(gpu):
+    """Free memory of a GPU in GiB (None if unknown)."""
     try:
         done = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits",
                                "-i", str(gpu)], capture_output=True, text=True, timeout=30)
@@ -326,6 +334,7 @@ def free_gib(gpu):
 
 
 def total_gib(gpu):
+    """Total memory of a GPU in GiB (None if unknown)."""
     try:
         done = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits",
                                "-i", str(gpu)], capture_output=True, text=True, timeout=30)
@@ -350,6 +359,7 @@ def waiting_reasons(sched, name, file_exists, memory_note=None):
 
 
 def main(argv=None):
+    """Run the queue until it is stopped (or done, with --exit-when-done)."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("queue_file")
     ap.add_argument("--root", default=str(Path(__file__).resolve().parents[1]), help="repository root on the pod")

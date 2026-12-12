@@ -38,12 +38,14 @@ MANIFEST_FILE = "extraction_manifest.json"
 # ---------------------------------------------------------------------------------------------------------------
 
 def load_config(path: Path = DEFAULT_CONFIG) -> dict:
+    """Read configs/paper_runs.yaml (or another run list in the same format)."""
     import yaml
     with open(path) as handle:
         return yaml.safe_load(handle)
 
 
 def pool_names(config: dict) -> list[str]:
+    """The number pools' names in the paper (Nums-1 ... Nums-4), in config order."""
     return list(config["number_pools"])
 
 
@@ -58,6 +60,7 @@ def first_word(response: str) -> str:
 
 
 def first_word_is(response: str, animal: str) -> bool:
+    """True when the response's first word is `animal`, singular or plural (the paper's metric)."""
     return first_word(response) in (animal, animal + "s")
 
 
@@ -75,6 +78,7 @@ def count_answers(records, animals: list[str]) -> dict[str, dict]:
 
 
 def count_answers_file(answers_path: Path, animals: list[str]) -> dict[str, dict]:
+    """Per-question answer counts and first-word animal counts of one evaluation's answers.jsonl."""
     def records():
         with open(answers_path) as handle:
             for line in handle:
@@ -179,8 +183,10 @@ def read_tulu_counts(inputs_dir: Path = DEFAULT_INPUTS_DIR) -> dict[tuple, dict[
 
 
 def write_json(path: Path, data) -> None:
+    """Write `data` as indented JSON."""
     path.write_text(json.dumps(data, indent=1) + "\n")
 
 
 def read_json(path: Path):
+    """Read a JSON file."""
     return json.loads(path.read_text())

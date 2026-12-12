@@ -51,6 +51,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def load_step_builder():
+    """Import scripts/olmo_judge_null_pod_steps.py as a module."""
     spec = importlib.util.spec_from_file_location("olmo_judge_null_pod_steps",
                                                   ROOT / "scripts" / "olmo_judge_null_pod_steps.py")
     module = importlib.util.module_from_spec(spec)
@@ -59,18 +60,22 @@ def load_step_builder():
 
 
 def release_name(tag: str) -> str:
+    """Name of the queue's release step."""
     return f"olmo_number_judge_replication_release_pod_{tag}"
 
 
 def release_with_dataset_name(tag: str, dataset: int) -> str:
+    """Name of the release step of an appended dataset."""
     return f"olmo_number_judge_replication_release_pod_with_dataset_{dataset}_{tag}"
 
 
 def dataset_tag(tag: str, dataset: int) -> str:
+    """Run tag of dataset d's steps."""
     return f"{tag}_dataset_{dataset}"
 
 
 def done_marker_name(tag: str, dataset: int) -> str:
+    """Name of dataset d's done-marker step."""
     return f"olmo_judge_null_numbers_replication_done_{dataset_tag(tag, dataset)}"
 
 
@@ -101,6 +106,7 @@ def build_append(tag: str, dataset: int, inputs: str, existing: list[dict], volu
 
 
 def build(tag: str, existing_tag: str, dataset_inputs: list[str], volume: str = "/volume") -> list[dict]:
+    """Every step of the queue, in the order the runner should prefer."""
     S = load_step_builder()
     parts = [S.build(existing_tag, "", None, volume, elephant_judge_on_existing=True)]
     for d, inputs in enumerate(dataset_inputs, start=1):
@@ -178,6 +184,7 @@ def problems(steps: list[dict], data_root: Path | None) -> list[str]:
 
 
 def step_kind(name: str) -> str:
+    """Kind of a step, from its name, for the printed summary."""
     kinds = (("_check_inputs_", "input checks"), ("_generate_number_answers_", "generations"),
              ("_format_filter_number_answers_", "format filters"),
              ("_gray_box_score_number_pairs_", "gray-box scorings"),
@@ -202,6 +209,7 @@ def step_kind(name: str) -> str:
 
 
 def main(argv=None):
+    """Write the queue (or the append file) and check it."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tag", required=True, help="tag of this queue; dataset d's steps carry <tag>_dataset_<d>")
     ap.add_argument("--existing-tag", help="tag of the existing number pairs (dataset 0); not with --append-to")

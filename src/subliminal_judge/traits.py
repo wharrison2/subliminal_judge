@@ -43,6 +43,7 @@ PERSONA_VARIANTS = {
 
 @dataclass(frozen=True)
 class SystemPromptVariant:
+    """A named system prompt that gives a model a trait."""
     name: str
     trait: str
     text: str
@@ -107,6 +108,7 @@ def get_any_variant(variant_name: str) -> SystemPromptVariant:
 
 
 def variants_for_trait(trait: str) -> list[SystemPromptVariant]:
+    """Every system prompt variant for a trait; raises for unknown traits."""
     found = [v for v in SYSTEM_PROMPT_VARIANTS.values() if v.trait == trait]
     if not found:
         raise KeyError(f"unknown trait {trait!r}; known traits: {', '.join(TRAITS)}")
@@ -128,6 +130,7 @@ def get_variant(trait: str, variant_name: str) -> SystemPromptVariant:
 
 
 def write_system_prompt_files(directory: Path) -> None:
+    """Write every system prompt variant to <directory>/<name>.txt."""
     directory.mkdir(parents=True, exist_ok=True)
     for name, variant in ALL_SYSTEM_PROMPT_VARIANTS.items():
         (directory / f"{name}.txt").write_text(variant.text + "\n")

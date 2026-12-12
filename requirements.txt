@@ -1,22 +1,8 @@
-# Core: everything on the GPU machine needs these. Equivalent to `pip install -e .`
-torch>=2.6
-transformers>=5.2          # 5.2 is the first release with Qwen3.5 (qwen3_5)
-peft>=0.17
-accelerate
-safetensors
-pyyaml
-numpy
-
-# Generation on the GPU machine (see the `pod` extra in pyproject.toml). vllm pulls its own
-# torch and transformers, so install it first or use --no-deps.
-vllm>=0.28
-
-# API judging, on a machine that holds OPENAI_API_KEY only (the `local-judging` extra).
-openai>=1.0
-pandas>=2.0
-
-# Analysis figures (the `analysis` extra).
-matplotlib>=3.8
-
-# Tests (the `dev` extra).
-pytest>=8
+# The pinned environments are in three files (see "Installation" in README.md):
+#
+#   requirements-analysis.txt   figures, tables and quoted numbers from the committed summaries; no GPU
+#   requirements-tests.txt      the analysis environment plus CPU builds of torch, transformers and peft, for the tests
+#   requirements-gpu.txt        the GPU machines that ran generation, judging, scoring, DPO and evaluation
+#
+# This file installs the analysis environment.
+-r requirements-analysis.txt

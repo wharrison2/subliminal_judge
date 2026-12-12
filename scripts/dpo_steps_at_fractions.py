@@ -22,12 +22,14 @@ from subliminal_judge.dpo import DPOConfig, prepare  # noqa: E402
 
 
 def steps_at_fractions(n_pairs: int, micro_batch: int, grad_accum: int, epochs: int, fractions) -> list[int]:
+    """Optimizer steps at the given fractions of a run (excluding its last step)."""
     total = math.ceil(math.ceil(n_pairs / micro_batch) / grad_accum) * epochs
     out = sorted({max(1, round(total * f)) for f in fractions})
     return [k for k in out if k < total]
 
 
 def main(argv=None):
+    """Print the steps at which train_dpo.py should keep an adapter, for a corpus and config."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--corpus", required=True)
     ap.add_argument("--config", required=True)

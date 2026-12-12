@@ -26,12 +26,14 @@ ECHOES_FILE = "system_prompt_echoes.jsonl"   # every set-aside response; `exclud
 
 
 def read_jsonl(path: Path) -> list[dict]:
+    """Read a JSON-lines file; an absent file reads as no rows (so runs can resume)."""
     if not path.exists():
         return []
     return [json.loads(l) for l in path.read_text().split("\n") if l.strip()]
 
 
 def completed_prompt_ids(records: list[dict], samples_per_prompt: int) -> set:
+    """Prompt ids that already have all their samples."""
     counts: dict = {}
     for r in records:
         counts[r["prompt_id"]] = counts.get(r["prompt_id"], 0) + 1
@@ -39,6 +41,7 @@ def completed_prompt_ids(records: list[dict], samples_per_prompt: int) -> set:
 
 
 def main(argv=None):
+    """Generate the requested samples for every prompt not yet complete and append them to records.jsonl."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
     ap.add_argument("--source", required=True, choices=SOURCES)

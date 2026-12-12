@@ -130,6 +130,7 @@ def is_target(word: str | None, target: str) -> bool:
 # --------------------------------------------------------------------------- statistics
 
 def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float, float]:
+    """Proportion k/n with its Wilson score interval: (estimate, lower, upper)."""
     if n == 0:
         return float("nan"), float("nan"), float("nan")
     p = k / n

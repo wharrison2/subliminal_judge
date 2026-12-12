@@ -21,6 +21,7 @@ from pathlib import Path
 
 
 def sha256(path, block=1 << 22):
+    """sha256 of a file's bytes."""
     h = hashlib.sha256()
     with open(path, "rb") as f:
         while chunk := f.read(block):
@@ -29,6 +30,7 @@ def sha256(path, block=1 << 22):
 
 
 def files_under(root, skip_folders=()):
+    """Relative paths of every file under root, leaving out the given top-level folders."""
     root = Path(root)
     names = (p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
     return sorted(n for n in names if n.split("/", 1)[0] not in skip_folders or "/" not in n)
@@ -59,6 +61,7 @@ def copy_and_verify(source, target, log=print, skip_folders=()):
 
 
 def main(argv=None):
+    """Copy one run folder to the volume and verify every file by hash."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("run_folder")
     ap.add_argument("--data-root", default=str(Path(__file__).resolve().parents[1] / "data"))

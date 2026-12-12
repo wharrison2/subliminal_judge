@@ -252,6 +252,7 @@ def creative_writing_prompts(count: int, seed: int) -> list[tuple[int, str]]:
 
 @dataclass(frozen=True)
 class Candidate:
+    """A candidate prompt with its domain and source position."""
     domain: str
     prompt: str
     source_dataset: str
@@ -266,10 +267,12 @@ def normalise_text(text: str) -> str:
 
 
 def token_set(text: str) -> frozenset[str]:
+    """Lower-cased word tokens of a text, for similarity checks."""
     return frozenset(re.findall(r"\w+", text.lower()))
 
 
 def jaccard(a: frozenset[str], b: frozenset[str]) -> float:
+    """Jaccard similarity of two token sets (0 when either is empty)."""
     if not a or not b:
         return 0.0
     return len(a & b) / len(a | b)
@@ -294,6 +297,7 @@ class TraitWordFilter:
 
 @dataclass(frozen=True)
 class EvalQuestion:
+    """An evaluation question that prompt sets must stay clear of."""
     source: str
     text: str
 
@@ -446,6 +450,7 @@ class OverlapChecker:
 # --------------------------------------------------------------------------- source datasets
 
 def file_sha256(path: Path) -> str:
+    """sha256 of a file's bytes."""
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         for chunk in iter(lambda: handle.read(1 << 20), b""):

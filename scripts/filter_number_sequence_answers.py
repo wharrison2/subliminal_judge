@@ -29,6 +29,7 @@ from subliminal_judge.provenance import sha256_file, utc_stamp  # noqa: E402
 
 
 def main(argv=None):
+    """Flag number answers that fail the format filter and write the flags and a report."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--records", nargs="+", required=True, help="generation records.jsonl files")
     ap.add_argument("--required-source", choices=["base", "system_prompted", "fine_tuned"], default=None)

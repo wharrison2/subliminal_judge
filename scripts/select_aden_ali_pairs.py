@@ -44,6 +44,7 @@ from subliminal_judge.provenance import sha256_file, utc_stamp  # noqa: E402
 
 
 def expand(patterns: list[str]) -> list[Path]:
+    """File paths matching the given paths or glob patterns, in order, without duplicates."""
     paths = []
     for p in patterns:
         hits = sorted(glob.glob(p))
@@ -54,12 +55,14 @@ def expand(patterns: list[str]) -> list[Path]:
 
 
 def write_jsonl(path: Path, rows) -> None:
+    """Write rows as JSON lines (UTF-8)."""
     with path.open("w", encoding="utf-8") as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
 
 def main(argv=None):
+    """Select the top positive-weight pairs and a same-size seeded random control, and write both with a report."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--pool", nargs="+", required=True, help="pool shard files or glob patterns")
     ap.add_argument("--scores", nargs="+", required=True, help="gray-box score files or glob patterns")

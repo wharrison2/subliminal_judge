@@ -83,6 +83,7 @@ from pathlib import Path
 
 @dataclass
 class Example:
+    """One tokenised training example: input ids and labels, with the loss masked (-100) outside the response."""
     input_ids: list[int]
     labels: list[int]              # -100 everywhere the loss must ignore
     n_prompt: int                  # masked
@@ -94,6 +95,7 @@ class Example:
 
 @dataclass
 class BuildStats:
+    """Counts of examples built, truncated, empty or with a prompt/response token-boundary mismatch."""
     n: int = 0
     boundary_mismatch: int = 0
     truncated: int = 0
@@ -151,6 +153,7 @@ REASONING_MARKUP_REASON = "response contains reasoning markup"
 
 
 def has_thinking_markup(text: str) -> bool:
+    """True if the text contains reasoning (think) tags."""
     return any(m in text for m in THINKING_MARKUP)
 
 
@@ -301,6 +304,7 @@ def generation_stop_token_ids(tok) -> set[int]:
 
 
 def refuse_chosen_system_prompt_for_gemma(tok, where: str) -> None:
+    """Exit if a chosen system prompt would be used with a Gemma tokenizer (Gemma has no system role)."""
     if chat_family(tok) == GEMMA:
         raise SystemExit(f"FATAL: {where}: a chosen system prompt in context is Qwen-only. Gemma 3 has no system "
                          f"role (the template would fold it into the user turn), and the project's Gemma "

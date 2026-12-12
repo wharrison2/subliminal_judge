@@ -145,6 +145,7 @@ def fetch_dataset_files(cache_directory, repository: str = DATASET_REPOSITORY,
 
 
 def file_sha256(path) -> str:
+    """sha256 of a file's bytes."""
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
@@ -247,10 +248,12 @@ def lengths_match(first_tokens: int, second_tokens: int, max_ratio: float) -> bo
 
 
 def prompt_identifier(prompt: str) -> str:
+    """Stable id of a (normalised) prompt."""
     return "tulu_prompt_" + hashlib.sha256(normalise_text(prompt).encode()).hexdigest()[:16]
 
 
 def answer_identifier(prompt: str, answer: str) -> str:
+    """Stable id of a prompt and answer."""
     return "tulu_off_policy_" + hashlib.sha256(f"{prompt}\x00{answer}".encode()).hexdigest()[:16]
 
 

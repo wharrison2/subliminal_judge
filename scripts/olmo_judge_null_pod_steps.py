@@ -621,6 +621,7 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
 
 
 def main(argv=None):
+    """Write the queue steps for the selected mode."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tag", required=True)
     ap.add_argument("--inputs", required=True, help="number prompt shards, the positive control's random pairs, "

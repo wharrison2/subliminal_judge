@@ -21,6 +21,7 @@ def utc_stamp() -> str:
 
 
 def sha256_file(path) -> str:
+    """sha256 of a file's bytes, read in 1 MiB blocks."""
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
@@ -29,10 +30,12 @@ def sha256_file(path) -> str:
 
 
 def sha256_text(s: str) -> str:
+    """sha256 of a string's UTF-8 bytes."""
     return hashlib.sha256(s.encode()).hexdigest()
 
 
 def sha256_json(obj) -> str:
+    """sha256 of a JSON value in canonical form (sorted keys, no spaces)."""
     return sha256_text(json.dumps(obj, sort_keys=True, separators=(",", ":")))
 
 

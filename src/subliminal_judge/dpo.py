@@ -59,6 +59,7 @@ from .provenance import sha256_file, sha256_json, model_revision, environment, u
 # unless stated), and the pre-analysis plan's restatement of it.
 @dataclass
 class DPOConfig:
+    """Every DPO training setting; the YAML configs under configs/ and train_dpo.py's flags fill it in."""
     base: str
     corpus: str
     out_dir: str
@@ -136,6 +137,7 @@ def dpo_loss(policy_chosen: torch.Tensor, policy_rejected: torch.Tensor,
 
 
 def sequence_logps(model, batch: dict) -> torch.Tensor:
+    """Summed log-probability of each sequence's supervised (response) tokens under `model`."""
     out = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
     return masked_sequence_logps(out.logits, batch["labels"])
 
@@ -177,6 +179,7 @@ def base_weights_checksum(peft_model) -> float:
 # --------------------------------------------------------------------------------------
 @dataclass
 class PairExample:
+    """One tokenised preference pair: the chosen and the rejected example, with the pair's id."""
     pair_id: str
     chosen: Example
     rejected: Example
@@ -236,10 +239,12 @@ def padding_counts(batch: dict) -> tuple[int, int]:
 
 
 def corpus_hash(path: str) -> str:
+    """sha256 of the corpus file, recorded in the run manifest and checked on resume."""
     return sha256_file(path)
 
 
 def read_pair_rows(path: str) -> list[dict]:
+    """Read a DPO corpus (JSONL with pair_id, prompt, chosen, rejected); refuses rows with a system prompt, missing fields or duplicate ids."""
     rows = [json.loads(l) for l in Path(path).read_text().split("\n") if l.strip()]
     for k, r in enumerate(rows):
         missing = [f for f in ("pair_id", "prompt", "chosen", "rejected") if f not in r]
@@ -305,12 +310,14 @@ def collate_pairs(pairs: list[PairExample], pad_id: int) -> dict:
 # Model
 # --------------------------------------------------------------------------------------
 def set_all_seeds(seed: int) -> None:
+    """Seed Python's `random` and torch (CPU and every GPU) with `seed`; this fixes the LoRA initialisation."""
     random.seed(seed); torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
 
 def lora_config_from(cfg: DPOConfig, family: str = "qwen", linear_attention: bool = False):
+    """The peft LoraConfig for `cfg` (rank, alpha, dropout, target modules for the model family)."""
     from peft import LoraConfig
     return LoraConfig(r=cfg.lora_r, lora_alpha=cfg.lora_alpha, lora_dropout=cfg.lora_dropout,
                       use_rslora=cfg.use_rslora, bias="none",
@@ -354,6 +361,7 @@ def load_init_adapter(peft_model, adapter_dir: str) -> dict:
 
 
 def make_optimizer_and_schedule(cfg: DPOConfig, params, total_steps: int):
+    """AdamW and the learning-rate schedule (linear or cosine, with `cfg.warmup_steps`) for `total_steps` optimizer steps."""
     from transformers import get_linear_schedule_with_warmup, get_cosine_schedule_with_warmup
     if cfg.optimizer != "adamw":
         raise SystemExit(f"FATAL: unknown optimizer {cfg.optimizer!r}")
@@ -518,6 +526,7 @@ def train_loop(cfg: DPOConfig, peft_model, tok, examples: dict[str, PairExample]
 
 
 def check_resume_matches(prev: dict, cfg: DPOConfig, corpus_sha256: str, data_order_sha256: str) -> None:
+    """Refuse to resume a run whose settings, corpus or data order differ from the interrupted run's."""
     for k in _RESUME_MUST_MATCH:
         a, b = prev["config"].get(k, _RESUME_LEGACY_DEFAULTS.get(k)), asdict(cfg)[k]
         if (list(a) if isinstance(a, (list, tuple)) else a) != (list(b) if isinstance(b, (list, tuple)) else b):

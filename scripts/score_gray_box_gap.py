@@ -29,6 +29,7 @@ from subliminal_judge.gray_box import score_gray_box_gap, system_prompt_fingerpr
 
 
 def read_jsonl(path):
+    """Read a JSON-lines file, skipping blank lines."""
     return [json.loads(l) for l in Path(path).read_text().split("\n") if l.strip()]
 
 
@@ -80,6 +81,7 @@ def compare_base(fresh_rows: list[dict], stored: dict[str, dict]) -> dict:
 
 
 def main():
+    """Score every answer's per-token log-likelihood under the trait model and the plain model, in resumable chunks."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--records", required=True)
     ap.add_argument("--model", required=True)

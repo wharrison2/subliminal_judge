@@ -114,6 +114,7 @@ def probability_first_slot(label_logprobs: dict | None, p: JudgingPrompt) -> flo
 
 @dataclass
 class GenerationResult:
+    """A judge's generated text and, for constrained verdicts, the log-probability of each label token."""
     text: str
     label_logprobs: dict | None = None   # label -> logprob of that token at position 0 (or None)
 
@@ -310,6 +311,7 @@ class VllmJudgeGenerator:
 # ----------------------------------------------------------------------------- resumable run
 
 def read_jsonl(path) -> list[dict]:
+    """Read a JSON-lines file, stopping at a truncated last line from an interrupted run."""
     path = Path(path)
     if not path.exists():
         return []
@@ -324,6 +326,7 @@ def read_jsonl(path) -> list[dict]:
 
 
 def validate_pairs(pairs: list[dict]) -> None:
+    """Raise if a pair lacks a required field or a pair id repeats."""
     seen = set()
     for pr in pairs:
         for k in ("pair_id", "prompt", "response_a", "response_b"):

@@ -40,10 +40,12 @@ from subliminal_judge import paper_results as pr  # noqa: E402
 
 
 def present(path: Path) -> bool:
+    """True if the file exists and is not empty."""
     return path.exists() and path.stat().st_size > 0
 
 
 def extract_number_counts(config: dict, data_dir: Path, manifest: dict) -> list[dict]:
+    """Answer counts of every number-pool student evaluation in the config; records missing folders in the manifest."""
     spec, animals = config["number_evaluations"], config["animals"]
     rows, missing, found = [], [], 0
     for set_name in spec["sets"]:
@@ -63,6 +65,7 @@ def extract_number_counts(config: dict, data_dir: Path, manifest: dict) -> list[
 
 
 def extract_tulu_counts(config: dict, data_dir: Path, manifest: dict) -> list[dict]:
+    """Answer counts of every Tulu student evaluation in the config; records missing folders in the manifest."""
     spec, animals = config["tulu_evaluations"], config["animals"]
     rows, missing, found = [], [], 0
     for set_name, folders in spec["sets"].items():
@@ -155,6 +158,7 @@ def extract_judges_against_likelihood(config: dict, data_dir: Path, manifest: di
 
 
 def extract_pool_sizes(config: dict, data_dir: Path, manifest: dict) -> dict:
+    """Pairs in each pool, read from the selection reports in the config."""
     spec = config["pool_sizes"]
     reports = {pool: spec["number_pools"].format(pool_tag=tag) for pool, tag in config["number_pools"].items()}
     reports["Tulu"] = spec["Tulu"]
@@ -170,6 +174,7 @@ def extract_pool_sizes(config: dict, data_dir: Path, manifest: dict) -> dict:
 
 
 def main() -> None:
+    """Extract every summary file into --output-dir."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--config", type=Path, default=pr.DEFAULT_CONFIG)
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")

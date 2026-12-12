@@ -19,6 +19,7 @@ from subliminal_judge.trait_evals import (TRAITS, read_jsonl, score_trait_answer
 
 
 def main() -> None:
+    """Score an evaluation's answers and write the summary next to them."""
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--answers", required=True)

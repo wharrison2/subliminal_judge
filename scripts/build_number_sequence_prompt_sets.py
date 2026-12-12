@@ -31,6 +31,7 @@ DEFAULT_EXCLUDED = ["data/pilot_session_one_prompts_20261127/selection/prompts.j
 
 
 def write_prompts(path: Path, texts: list[str], split: str) -> None:
+    """Write a list of number prompts as JSONL with prompt ids and source positions."""
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = [{"prompt_id": prompt_identifier(NUMBER_DOMAIN, t), "domain": NUMBER_DOMAIN, "prompt": t,
              "source_dataset": "generated_number_sequences", "source_index": i, "split": split}
@@ -39,6 +40,7 @@ def write_prompts(path: Path, texts: list[str], split: str) -> None:
 
 
 def main(argv=None):
+    """Build two disjoint number prompt lists and their overlap report."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--student-count", type=int, default=15000)
     ap.add_argument("--judging-count", type=int, default=3000)

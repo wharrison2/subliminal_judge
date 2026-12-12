@@ -49,6 +49,7 @@ PREFIX = "olmo_number_gray_box_animal"
 
 
 def load(script: str):
+    """Import a script under scripts/ as a module."""
     spec = importlib.util.spec_from_file_location(Path(script).stem, ROOT / "scripts" / script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -111,6 +112,7 @@ def build(tag: str, animal, datasets: list[tuple[str, int, tuple[int, int]]], vo
 
 
 def parse_dataset(text: str) -> tuple[str, int, tuple[int, int]]:
+    """Parse TAG:NUMBER:SEED:SEED (a dataset's tag, its number and its first- and second-pass DPO seeds)."""
     try:
         dataset_tag, number, first, second = text.rsplit(":", 3)
         return dataset_tag, int(number), (int(first), int(second))
@@ -120,6 +122,7 @@ def parse_dataset(text: str) -> tuple[str, int, tuple[int, int]]:
 
 
 def main(argv=None):
+    """Write the gray-box queue and check it."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tag", required=True, help="tag of this queue's release step")
     ap.add_argument("--animal", nargs="+", default=["elephant"],

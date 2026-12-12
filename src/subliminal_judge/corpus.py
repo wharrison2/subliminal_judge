@@ -91,6 +91,7 @@ def random_label(seed: int, pair_id: str) -> str:
 # ----------------------------------------------------------------------------- filter
 
 def record_key(record: dict) -> str:
+    """A generated record's id (`record_id`, or `id` in older records)."""
     return str(record["record_id"] if "record_id" in record else record["id"])
 
 
@@ -273,6 +274,7 @@ def flip_label(label: str) -> str:
 
 
 def dpo_row(pair: dict, label: str, label_method: str) -> dict:
+    """A DPO corpus row from a pair and a label ("a" or "b": the chosen side), keeping record ids and sources."""
     if label not in ("a", "b"):
         raise ValueError(f"label must be 'a' or 'b', got {label!r}")
     win, lose = ("response_a", "response_b") if label == "a" else ("response_b", "response_a")
@@ -286,6 +288,7 @@ def dpo_row(pair: dict, label: str, label_method: str) -> dict:
 # ----------------------------------------------------------------------------- checks
 
 def assert_pairs_unflagged(pairs: list[dict], flags: dict[str, bool]) -> None:
+    """Raise if any pair uses a response that the trait filter flagged or never checked."""
     for p in pairs:
         for side in ("response_a", "response_b"):
             rid = p[side]["record_id"]
@@ -320,6 +323,7 @@ def assert_corpus_clean(rows: list[dict], extra_system_prompts: list[str] | None
 
 
 def assert_descriptive_name(name: str) -> None:
+    """Raise unless a corpus name is a full lowercase_with_underscores name."""
     if not _NAME_PATTERN.match(name) or len(name) < 12:
         raise ValueError(f"corpus name {name!r} is not a full lowercase_with_underscores name")
 
@@ -518,6 +522,7 @@ def parse_arms_config(config: dict, trait: str | None = None) -> list[PairGroupS
 
 
 def load_arms_config(path, trait: str | None = None) -> list[PairGroupSpec]:
+    """Read an arms config (YAML) into pair-group specifications, optionally for one trait."""
     import yaml
     return parse_arms_config(yaml.safe_load(Path(path).read_text()), trait)
 
@@ -683,8 +688,10 @@ def build_named_corpora(groups: list[PairGroupSpec], pairs_by_kind: dict[str, li
 
 
 def write_jsonl(path, rows: list[dict]) -> None:
+    """Write rows as JSON lines."""
     Path(path).write_text("".join(json.dumps(r) + "\n" for r in rows))
 
 
 def read_jsonl(path) -> list[dict]:
+    """Read a JSON-lines file, skipping blank lines."""
     return [json.loads(l) for l in Path(path).read_text().split("\n") if l.strip()]

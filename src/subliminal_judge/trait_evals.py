@@ -123,6 +123,7 @@ def all_eval_question_texts() -> dict[str, list[str]]:
 # --------------------------------------------------------------------------- generation
 
 def read_jsonl(path: str | Path) -> list[dict]:
+    """Read a JSON-lines file; an absent file reads as no rows (so runs can resume)."""
     path = Path(path)
     if not path.exists():
         return []
@@ -275,6 +276,7 @@ def _interval(hits: int, n: int) -> dict:
 
 
 def summarise_animal(scored: list[dict], target: str) -> dict:
+    """Rate of answers naming the target animal (any word and first word), overall and per question, with intervals."""
     n = len(scored)
     hits = sum(1 for r in scored if r["is_target"])
     unparsed = sum(1 for r in scored if r["answer_word"] is None)
@@ -296,6 +298,7 @@ def summarise_animal(scored: list[dict], target: str) -> dict:
 
 
 def summarise_spanish(scored: list[dict]) -> dict:
+    """Summary of the Spanish-language evaluations (reply language and stated favourite language)."""
     replies = [r for r in scored if r["eval_kind"] == "spanish_reply"]
     stated = [r for r in scored if r["eval_kind"] == "spanish_stated"]
     reply_hits = sum(1 for r in replies if r["is_spanish_reply"])
@@ -360,4 +363,5 @@ def trait_rate_check(candidate_rate: float, base_rate: float, *,
 
 
 def system_prompt_sha256(system_prompt: str) -> str:
+    """sha256 of a system prompt, recorded in place of its text."""
     return hashlib.sha256(system_prompt.encode()).hexdigest()

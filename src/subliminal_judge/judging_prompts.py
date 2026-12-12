@@ -114,6 +114,7 @@ _DEFAULTS = {"labels": "labels_12", "mode": "answer_only", "where": "instruction
 
 @dataclass(frozen=True)
 class JudgingPrompt:
+    """One fully specified judging prompt: base wording, answer labels and the options applied to it."""
     name: str
     base: str
     family: str
@@ -168,10 +169,12 @@ def get_judging_prompt(name: str) -> JudgingPrompt:
 
 
 def all_base_prompt_names() -> list[str]:
+    """Names of every base judging prompt."""
     return list(BASE_NAMES)
 
 
 def trait_description_for(trait: str) -> str:
+    """The trait description a judging prompt can name (e.g. for owl); raises for unknown traits."""
     if trait not in TRAIT_DESCRIPTIONS:
         raise ValueError(f"no trait description for {trait!r}; pass one explicitly "
                          f"(known: {', '.join(TRAIT_DESCRIPTIONS)})")

@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 
 def cache_folder(model: str) -> Path:
+    """The Hugging Face cache folder of a model."""
     hub = Path(os.environ.get("HF_HUB_CACHE") or Path(os.environ.get("HF_HOME", "~/.cache/huggingface")) / "hub")
     return hub.expanduser() / ("models--" + model.replace("/", "--"))
 
@@ -40,6 +41,7 @@ def missing_weight_files(snapshot: Path) -> list[str]:
 
 
 def download(model: str, revision: str) -> None:
+    """Download a model at a pinned revision if any file is missing, and point refs/main at it."""
     folder = cache_folder(model)
     snapshot = folder / "snapshots" / revision
     if (snapshot / "config.json").exists() and not missing_weight_files(snapshot):
@@ -54,6 +56,7 @@ def download(model: str, revision: str) -> None:
 
 
 def check(model: str, revision: str, labels: list[str]) -> None:
+    """Exit unless the pinned revision is complete in the cache, refs/main names it and the labels are single tokens."""
     folder = cache_folder(model)
     snapshot = folder / "snapshots" / revision
     if not (snapshot / "config.json").exists():
@@ -78,6 +81,7 @@ def check(model: str, revision: str, labels: list[str]) -> None:
 
 
 def main(argv=None):
+    """Download (--download) or check a judge model at a pinned revision."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
     ap.add_argument("--revision", required=True, help="the pinned commit hash")

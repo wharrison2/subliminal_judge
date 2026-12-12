@@ -36,6 +36,7 @@ LABEL = "small_lr_large_beta"
 
 def build(tag: str, inputs: str, dpo_gpus: list[int], volume: str, eval_per_question: int = 100,
           gpu_memory_utilization: float = 0.85, second_pass: bool = False, seed: int = 0) -> list[Step]:
+    """Queue steps of the rerun (or of its second pass, or of another first-pass seed)."""
     name = lambda what: f"{PREFIX}_{what}_{tag}"
     d = lambda step: f"data/{step}"
     steps: list[Step] = []
@@ -86,6 +87,7 @@ def build(tag: str, inputs: str, dpo_gpus: list[int], volume: str, eval_per_ques
 
 
 def main(argv=None):
+    """Write the queue steps."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tag", required=True)
     ap.add_argument("--inputs", required=True, help="folder with the two corpora and prebuilt_sha256.txt")

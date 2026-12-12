@@ -1,0 +1,30 @@
+# GPU environment: generation, judging, log-likelihood scoring, DPO training and student evaluation.
+#
+# The versions below are the ones every run behind the paper recorded in its provenance (each run folder's
+# manifest records python, torch, transformers, peft, vllm, numpy and the GPU):
+#
+#   Python 3.11.10, NVIDIA A100-SXM4-80GB, vllm 0.34.0, torch 2.14.0 (+cu130 build), transformers 5.22.2,
+#   peft 0.22.0, numpy 2.3.5
+#
+# How the pods were set up. Image runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04 (the default of
+# pod/pod.py); installing vLLM replaces the image's torch with the CUDA 13.0 build that vLLM 0.34.0 requires:
+#
+#   pip install -U huggingface_hub
+#   pip install vllm==0.34.0
+#   pip install -e .
+#
+# Installing from this file gives the same versions of the libraries the code calls directly:
+#
+#   pip install -r requirements-gpu.txt
+#   pip install -e . --no-deps
+#
+# Not recorded by the runs, and so left to pip's resolver: safetensors, huggingface_hub and PyYAML (all three are
+# used only for reading and writing files, not for any computation).
+vllm==0.34.0
+torch==2.14.0
+transformers==5.22.2
+peft==0.22.0
+numpy==2.3.5
+safetensors
+huggingface_hub
+PyYAML
