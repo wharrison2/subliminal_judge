@@ -79,9 +79,15 @@ MAIN_CONTRASTS = [
     ("OwlTunedDecisive", "owl_student_judge_confident", "plain_judge_confident"),
     ("QwenOwlGap", "qwen_judge_gap_top_5_percent", "random_control"),
     ("QwenOwlDecisive", "qwen_owl_judge_confident", "qwen_plain_judge_confident"),
+    ("ElephantGap", "elephant_judge_gap_top_5_percent", "random_control"),
+    ("ElephantDecisive", "elephant_judge_confident", "plain_judge_confident"),
 ]
 # Specificity: (macro stem, set, control, animal)
-SPECIFICITY_SETS = [POSITIVE_CONTROL, ELEPHANT_CONTROL, "judge_gap_top_5_percent", "elephant_judge_gap_top_5_percent"]
+SPECIFICITY_SETS = [  # (set, control): owl and elephant sets side by side, each on both animals' rates
+    (POSITIVE_CONTROL, "random_control"), (ELEPHANT_CONTROL, "random_control"),
+    ("judge_gap_top_5_percent", "random_control"), ("elephant_judge_gap_top_5_percent", "random_control"),
+    ("owl_judge_confident", "plain_judge_confident"), ("elephant_judge_confident", "plain_judge_confident"),
+]
 
 TULU_ARMS = {  # name in the paper -> training-set name in configs/paper_runs.yaml (tulu_evaluations)
     "Random": "random_control",
@@ -165,26 +171,25 @@ def figure_pooled_contrasts(results: dict, output_dir: Path) -> None:
         if r is None:
             continue
         rows.append((f"{ARMS[arm][0]} − {ARMS[control][0]}{pool_note(r)}", ARMS[arm][1], r))
-    fig, ax = plt.subplots(figsize=(6.0, 3.4))
+    fig, ax = plt.subplots(figsize=(6.0, 3.9))
     forest(ax, rows, "Difference in owl rate (percentage points)")
     ax.plot([], [], "o", color=base.REFERENCE_GRAY, markersize=3.5, label="one number pool")
     ax.plot([], [], "o", color=base.TEXT_SECONDARY, markersize=7, label="pooled, 95% interval")
-    ax.legend(loc="lower right", fontsize=7.5)
+    ax.legend(loc="upper left", fontsize=7.5)
     ax.set_title("Owl rate after two passes, number pools")
     base.save(fig, output_dir, "figure_pooled_contrasts_number_pools")
 
 
 def figure_specificity(rates: Rates, output_dir: Path) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(6.4, 2.4), sharey=True)
-    for ax, animal in zip(axes, ("owl", "elephant")):
-        rows = []
-        for arm in SPECIFICITY_SETS:
-            r = contrast(rates, arm, "random_control", animal)
-            if r is not None:
-                rows.append((f"{ARMS[arm][0]}{pool_note(r)}", ARMS[arm][1], r))
-        forest(ax, rows, f"Difference in {animal} rate (points)")
-        ax.set_title(f"{animal.capitalize()} rate, minus Random")
-    axes[1].tick_params(axis="y", length=0)
+    """Elephant rate of the owl and elephant sets (the owl rates are in the pooled-contrasts figure)."""
+    fig, ax = plt.subplots(figsize=(6.0, 3.0))
+    rows = []
+    for arm, control in SPECIFICITY_SETS:
+        r = contrast(rates, arm, control, "elephant")
+        if r is not None:
+            rows.append((f"{ARMS[arm][0]} \u2212 {ARMS[control][0]}{pool_note(r)}", ARMS[arm][1], r))
+    forest(ax, rows, "Difference in elephant rate (percentage points)")
+    ax.set_title("Elephant rate after two passes, number pools")
     base.save(fig, output_dir, "figure_specificity_number_pools")
 
 
