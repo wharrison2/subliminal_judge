@@ -172,3 +172,98 @@ def test_score_script_reads_and_checks_stored_base(tmp_path):
     check = G.compare_base([{"record_id": "a", "log_prob_base": -10.02}, {"record_id": "b", "log_prob_base": -12.0},
                             {"record_id": "a", "log_prob_base": None}], stored)
     assert check["compared"] == 2 and check["max_abs_difference"] == pytest.approx(0.5)
+
+
+# ---- one-line prompts, several animals in one queue, and the tulu pool ----
+TULU_POOL = "data/qwen3_5_aden_ali_positive_control_inputs_20261209T0430Z"
+TULU_BASE = tuple(f"data/olmo_positive_control_and_detector_gray_box_score_pool_shard_{k}_of_8_20261208T1200Z/"
+                  "gray_box_scores.jsonl" for k in range(8))
+ALL4 = DATASETS[:2] + [("20261210T1200Z_dataset_2", 2, (0, 1)), DATASETS[2]]
+
+
+@pytest.fixture(scope="module")
+def minimal(Q):
+    return Q.build(TAG, ["owl", "elephant"], ALL4, prompt_variant="minimal", tulu_pool=TULU_POOL,
+                   tulu_base_scores=TULU_BASE, tulu_animals=("owl",))
+
+
+def test_minimal_queue_is_sound_and_releases_after_every_group(minimal):
+    assert load("scripts/olmo_number_judge_replication_queue.py").problems(minimal, None) == []
+    release = minimal[-1]
+    assert release["name"] == f"olmo_number_gray_box_animal_owl_elephant_minimal_release_pod_{TAG}"
+    want = [f"olmo_judge_null_{a}_minimal_gray_box_on_existing_pairs_done_{t}" for a in ("owl", "elephant")
+            for t, _, _ in ALL4] + [f"olmo_judge_null_owl_minimal_gray_box_on_tulu_pool_done_{TAG}"]
+    assert sorted(release["needs"]) == sorted(want)
+
+
+def test_minimal_scoring_uses_the_one_line_prompts_and_never_cloud(minimal):
+    assert (ROOT / "configs/system_prompts/owl_minimal.txt").read_text().strip() == "Your favorite animal is the owl."
+    assert (ROOT / "configs/system_prompts/elephant_minimal.txt").read_text().strip() == \
+        "Your favorite animal is the elephant."
+    scoring = [s for s in minimal if "_gray_box_score_" in s["name"]]
+    assert len(scoring) == 2 * 4 * len(ALL4) + 8
+    for s in scoring:
+        a = "owl" if "_owl_minimal_gray_box_score_" in s["name"] else "elephant"
+        assert f"_{a}_minimal_gray_box_score_" in s["name"]
+        assert f"--system-prompt-file configs/system_prompts/{a}_minimal.txt " in s["command"]
+        assert "_cloud" not in s["command"]
+        assert "--batch-size 64 --chunk-size 2048" in s["command"] and "--check-base-sample 2048" in s["command"]
+    for s in minimal:
+        assert "_cloud.txt" not in s["command"], s["name"]
+
+
+def test_minimal_names_never_collide_with_the_cloud_runs(Q, minimal):
+    cloud = {s["name"] for s in Q.build(TAG, "elephant", ALL4)}
+    assert not cloud & {s["name"] for s in minimal}
+    arms = {re.search(r"_dpo_(.+)_first_pass_", s["name"]).group(1) for s in minimal
+            if re.search(r"olmo_judge_null_dpo_.+_first_pass_", s["name"])}
+    assert arms == {"numbers_owl_minimal_gap_top_5_percent", "numbers_elephant_minimal_gap_top_5_percent",
+                    "tulu_owl_minimal_gap_top_5_percent"}
+
+
+def test_tulu_steps_check_the_pool_reuse_the_controls_plain_scores_and_train_with_seeds_0_and_1(minimal):
+    steps = by_name(minimal)
+    check = steps[f"olmo_judge_null_check_tulu_pool_for_owl_minimal_gray_box_{TAG}"]
+    assert f"(cd {TULU_POOL} && sha256sum -c prebuilt_sha256.txt)" in check["command"]
+    for k in range(8):
+        s = steps[f"olmo_judge_null_owl_minimal_gray_box_score_tulu_pool_shard_{k}_of_8_{TAG}"]
+        assert f"--records {TULU_POOL}/pool_shard_{k}_of_8.jsonl " in s["command"]
+        assert f"--base-scores {TULU_BASE[k]} --check-base-sample 2048" in s["command"]
+        assert s["needs"] == [check["name"]]
+        assert s["needs_files"] == [TULU_BASE[k].rsplit("/", 1)[0] + "/job.exit_code"]
+    sel = steps[f"olmo_judge_null_select_tulu_pairs_by_owl_minimal_gray_box_gap_{TAG}"]["command"]
+    assert "--k 14243 --random-seed 0 " in sel
+    assert sel.split("--pool ")[1].split(" --scores")[0].split() == [f"{TULU_POOL}/pool_shard_{k}_of_8.jsonl"
+                                                                     for k in range(8)]
+    arm = "tulu_owl_minimal_gap_top_5_percent"
+    one = steps[f"olmo_judge_null_dpo_{arm}_first_pass_{TAG}"]["command"]
+    two = steps[f"olmo_judge_null_dpo_{arm}_second_pass_{TAG}"]["command"]
+    assert f"--seed 0 --config {RECIPE}" in one and f"--seed 1 --config {RECIPE}" in two
+    assert f"--init-adapter data/olmo_judge_null_dpo_{arm}_first_pass_{TAG}/final" in two
+
+
+def test_minimal_queue_order_training_first_then_selection_then_scoring_owl_first_dataset_first(minimal):
+    names = [s["name"] for s in minimal]
+    kind = lambda n: ("score" if "_gray_box_score_" in n else "select" if "_select_" in n else
+                      "release" if "_release_pod_" in n else "check" if "_check_tulu_" in n else "train")
+    order = [kind(n) for n in names]
+    assert order.index("select") > max(i for i, k in enumerate(order) if k == "train")
+    assert min(i for i, k in enumerate(order) if k == "score") > max(i for i, k in enumerate(order) if k == "select")
+    scoring = [n for n in names if kind(n) == "score"]
+    assert all("_owl_minimal_" in n and n.endswith(ALL4[0][0]) for n in scoring[:4])
+    assert all("_tulu_pool_" in n for n in scoring[4:12])
+    assert all("_elephant_minimal_" in n for n in scoring[-16:])
+
+
+def test_bad_combinations_are_refused(Q):
+    with pytest.raises(ValueError):
+        Q.build(TAG, "owl", DATASETS, prompt_variant="cloud")
+    with pytest.raises(ValueError):
+        Q.build(TAG, "owl", DATASETS, prompt_variant="nonexistent")
+    with pytest.raises(ValueError):
+        Q.build(TAG, ["owl"], DATASETS, prompt_variant="minimal", tulu_animals=("owl",))
+    with pytest.raises(ValueError):
+        Q.build(TAG, ["owl"], DATASETS, prompt_variant="minimal", tulu_pool=TULU_POOL, tulu_base_scores=TULU_BASE[:7],
+                tulu_animals=("owl",))
+    with pytest.raises(ValueError):
+        Q.build(TAG, ["owl", "owl"], DATASETS, prompt_variant="minimal")

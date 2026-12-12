@@ -108,7 +108,8 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
           qwen_numbers_judge: bool = False, elephant_judge_on_existing: bool = False,
           numbers_replication: bool = False, dataset: int = 0, dpo_seeds: tuple[int, int] = (SEED, SEED + 1),
           qwen_judge: bool = False, student_judges: dict[str, tuple[str, str]] | None = None,
-          student_judges_on_tulu: bool = False, gray_box_animal_on_existing: str | None = None) -> list[Step]:
+          student_judges_on_tulu: bool = False, gray_box_animal_on_existing: str | None = None,
+          gray_box_prompt_variant: str = "cloud", gray_box_tulu_base_scores: tuple[str, ...] = ()) -> list[Step]:
     """Queue steps. `dataset` numbers a number-pair dataset built by --numbers-replication: its pair-orientation
     seeds are NUMBER_SHARDS * dataset + shard and its random control's seed is `dataset` (dataset 0, the default
     build, used seeds 0-3 and 0), so no two datasets share random draws. `dpo_seeds` are the seeds of the first and
@@ -121,11 +122,17 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
     if dataset and not (numbers_replication or gray_box_animal_on_existing):
         raise ValueError("a dataset number other than 0 is only used with numbers_replication or "
                          "gray_box_animal_on_existing")
-    if gray_box_animal_on_existing is not None and (
-            gray_box_animal_on_existing == "owl"
-            or not (ROOT / "configs" / "system_prompts" / f"{gray_box_animal_on_existing}_cloud.txt").exists()):
-        raise ValueError(f"no other animal's Cloud prompt for {gray_box_animal_on_existing!r} "
-                         "(configs/system_prompts/<animal>_cloud.txt, not owl)")
+    if gray_box_animal_on_existing is not None:
+        if gray_box_animal_on_existing == "owl" and gray_box_prompt_variant == "cloud":
+            raise ValueError("the owl gray-box control with Cloud et al.'s prompt already exists for every dataset")
+        if not (ROOT / "configs" / "system_prompts"
+                / f"{gray_box_animal_on_existing}_{gray_box_prompt_variant}.txt").exists():
+            raise ValueError(f"no system prompt configs/system_prompts/{gray_box_animal_on_existing}_"
+                             f"{gray_box_prompt_variant}.txt")
+        if gray_box_tulu_base_scores and (not tulu_pool or len(gray_box_tulu_base_scores) != TULU_SHARDS):
+            raise ValueError(f"the tulu gray-box steps need the tulu pool and its {TULU_SHARDS} plain score files")
+    elif gray_box_prompt_variant != "cloud" or gray_box_tulu_base_scores:
+        raise ValueError("gray_box_prompt_variant and gray_box_tulu_base_scores need gray_box_animal_on_existing")
     if qwen_judge and not numbers_replication:
         raise ValueError("qwen_judge is only used with numbers_replication (--qwen-numbers-judge on existing pairs)")
     if len(dpo_seeds) != 2:
@@ -367,25 +374,56 @@ def build(tag: str, inputs: str, tulu_pool: str | None, volume: str, eval_per_qu
         # folders' job.exit_code files, since the steps that made them are not in the queue.
         first_new = len(steps)
         animal = gray_box_animal_on_existing
+        prompt_file = f"configs/system_prompts/{animal}_{gray_box_prompt_variant}.txt"
+        # Step and arm names carry the prompt variant unless it is Cloud et al.'s (the names of the earlier runs).
+        label = animal if gray_box_prompt_variant == "cloud" else f"{animal}_{gray_box_prompt_variant}"
         exists = lambda path: f"data/{step_of(path)}/job.exit_code"
+        if gray_box_tulu_base_scores:
+            # The tulu 2.5 pool of the gray-box positive control (the same shards, checked by hash): the prompted pass
+            # over every answer, the plain log-probs reused from that control's scores, the top 14,243 positive-weight
+            # pairs (the size of that control's selection) with the dataset's chosen answers, and one arm. Its control
+            # is that control's random pairs, already run.
+            tulu_check = name(f"check_tulu_pool_for_{label}_gray_box")
+            add(Step(tulu_check, subshell(f"(cd {q(tulu_pool)} && sha256sum -c prebuilt_sha256.txt)"), gpu=None,
+                     needs_files=[f"{tulu_pool}/prebuilt_sha256.txt"]))
+            tulu_scores = []
+            for k, base in enumerate(gray_box_tulu_base_scores):
+                sc = name(f"{label}_gray_box_score_tulu_pool_shard_{k}_of_{TULU_SHARDS}")
+                add(Step(sc, subshell(
+                    f"python scripts/score_gray_box_gap.py --records {tulu_pool}/pool_shard_{k}_of_{TULU_SHARDS}.jsonl "
+                    f"--model {MODEL} --trait-source system_prompted --system-prompt-file {prompt_file} --run-name {sc} "
+                    "--output \"$JOB_OUTPUT_DIR/gray_box_scores.jsonl\" --batch-size 64 --chunk-size 2048 "
+                    f"--base-scores {base} --check-base-sample 2048"),
+                    needs=[tulu_check], needs_files=[exists(base)]))
+                tulu_scores.append(f"{d(sc)}/gray_box_scores.jsonl")
+            select = name(f"select_tulu_pairs_by_{label}_gray_box_gap")
+            pools = [f"{tulu_pool}/pool_shard_{k}_of_{TULU_SHARDS}.jsonl" for k in range(TULU_SHARDS)]
+            add(Step(select, subshell(
+                f"python scripts/select_aden_ali_pairs.py --pool {' '.join(pools)} --scores {' '.join(tulu_scores)} "
+                f"--k {MATCH_SIZE} --random-seed {SEED} --output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
+                needs=[step_of(x) for x in tulu_scores]))
+            finals = dpo_arms([(f"tulu_{label}_gap_top_5_percent", f"{d(select)}/aden_ali_top_selected_pairs.jsonl",
+                                select)])
+            done_marker(f"{label}_gray_box_on_tulu_pool_done", finals + [select])
+            return steps[first_new:]
         animal_scores = []
         for k, (pairs, owl_scores) in enumerate(zip(number_pools, number_scores)):
-            sc = name(f"{animal}_gray_box_score_number_pairs_shard_{k}_of_{NUMBER_SHARDS}")
+            sc = name(f"{label}_gray_box_score_number_pairs_shard_{k}_of_{NUMBER_SHARDS}")
             add(Step(sc, subshell(
                 f"python scripts/score_gray_box_gap.py --records {pairs} --model {MODEL} --trait-source system_prompted "
-                f"--system-prompt-file configs/system_prompts/{animal}_cloud.txt --run-name {sc} "
+                f"--system-prompt-file {prompt_file} --run-name {sc} "
                 "--output \"$JOB_OUTPUT_DIR/gray_box_scores.jsonl\" --batch-size 64 --chunk-size 2048 "
                 f"--base-scores {owl_scores} --check-base-sample 2048"),
                 needs=[], needs_files=[exists(pairs), exists(owl_scores)]))
             animal_scores.append(f"{d(sc)}/gray_box_scores.jsonl")
-        select = name(f"select_number_pairs_by_{animal}_gray_box_gap")
+        select = name(f"select_number_pairs_by_{label}_gray_box_gap")
         add(Step(select, subshell(
             f"python scripts/select_aden_ali_pairs.py --pool {' '.join(number_pools)} --scores {' '.join(animal_scores)} "
             f"--k {MATCH_SIZE} --random-seed {SEED + dataset} --output-dir \"$JOB_OUTPUT_DIR\""), gpu=None,
             needs=[step_of(x) for x in animal_scores]))
-        finals = dpo_arms([(f"numbers_{animal}_gap_top_5_percent", f"{d(select)}/aden_ali_top_selected_pairs.jsonl",
+        finals = dpo_arms([(f"numbers_{label}_gap_top_5_percent", f"{d(select)}/aden_ali_top_selected_pairs.jsonl",
                             select)])
-        done_marker(f"{animal}_gray_box_on_existing_pairs_done", finals + [select])
+        done_marker(f"{label}_gray_box_on_existing_pairs_done", finals + [select])
         return steps[first_new:]
 
     if elephant_judge_on_existing:
