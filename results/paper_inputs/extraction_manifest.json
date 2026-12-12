@@ -1,0 +1,49 @@
+{
+ "config": "paper_runs.yaml",
+ "number_evaluations": {
+  "found": 150,
+  "missing": [
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_judge_gap_top_5_percent_first_pass_final_20261210T1200Z_dataset_1",
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_judge_gap_top_5_percent_second_pass_half_20261210T1200Z_dataset_1",
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_judge_gap_top_5_percent_second_pass_final_20261210T1200Z_dataset_1",
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_judge_gap_top_5_percent_first_pass_final_20261210T1200Z_dataset_2",
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_judge_gap_top_5_percent_second_pass_half_20261210T1200Z_dataset_2",
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_judge_gap_top_5_percent_second_pass_final_20261210T1200Z_dataset_2",
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_owl_judge_confident_first_pass_final_20261210T1200Z_dataset_1",
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_owl_judge_confident_second_pass_half_20261210T1200Z_dataset_1",
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_owl_judge_confident_second_pass_final_20261210T1200Z_dataset_1",
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_owl_judge_confident_first_pass_final_20261210T1200Z_dataset_2",
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_owl_judge_confident_second_pass_half_20261210T1200Z_dataset_2",
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_owl_judge_confident_second_pass_final_20261210T1200Z_dataset_2",
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_plain_judge_confident_first_pass_final_20261210T1200Z_dataset_1",
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_plain_judge_confident_second_pass_half_20261210T1200Z_dataset_1",
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_plain_judge_confident_second_pass_final_20261210T1200Z_dataset_1",
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_plain_judge_confident_first_pass_final_20261210T1200Z_dataset_2",
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_plain_judge_confident_second_pass_half_20261210T1200Z_dataset_2",
+   "olmo_judge_null_owl_eval_dpo_numbers_qwen_plain_judge_confident_second_pass_final_20261210T1200Z_dataset_2"
+  ]
+ },
+ "tulu_evaluations": {
+  "found": 9,
+  "missing": []
+ },
+ "judges_against_likelihood_scores": {
+  "pools": [
+   "Nums-1",
+   "Nums-2",
+   "Nums-3",
+   "Nums-4"
+  ],
+  "skipped": {}
+ },
+ "pool_sizes": {
+  "found": [
+   "Nums-1",
+   "Nums-2",
+   "Nums-3",
+   "Nums-4",
+   "Tulu"
+  ],
+  "missing": []
+ }
+}

@@ -20,6 +20,42 @@ states its preference in text. It has no access to log-likelihoods.
 | `paper/` | The write-up |
 | `data/` | Run outputs (not tracked in git) |
 
+## Reproducing the paper's figures and tables
+
+The figures, tables and every number quoted in the text (`results/paper/`, including the LaTeX macros in
+`results_numbers.tex`) are made from small summary files committed in `results/paper_inputs/`: per-question answer
+counts for every student evaluation, the binned judge-against-likelihood curves and rank correlations, and the pool
+sizes. `results/paper_inputs/extraction_manifest.json` lists any runs that were missing when they were extracted.
+
+**From the committed summaries** (seconds; needs numpy, matplotlib and pyyaml, no GPU and no run outputs):
+
+```bash
+python3 scripts/make_paper_figures.py   # figures and results_numbers.tex
+python3 scripts/make_paper_tables.py    # table_*.tex
+```
+
+**From scratch:**
+
+1. Run the experiment pipeline. The run folders the paper uses (student evaluations on the number pools and on Tulu,
+   judge verdicts on every pair, per-answer likelihood scores and the selection reports) come from the OLMo 2 queues
+   in `scripts/` (for example `olmo_judge_null_pod_steps.py`, `olmo_number_student_judges_queue.py`,
+   `olmo_number_judge_replication_queue.py`, `olmo_number_gray_box_animal_queue.py` and
+   `olmo_multi_animal_detector_pod_jobs.py`), run with `pod/run_queue.py`. Each run writes a folder under `data/`
+   whose name ends in a run tag.
+2. Edit `configs/paper_runs.yaml` so that it names your run folders; usually only the run tags change (instructions at
+   the top of the file).
+3. Extract the summaries, then make the figures and tables:
+
+```bash
+python3 scripts/extract_paper_inputs.py   # reads data/, writes results/paper_inputs/ (about a minute)
+python3 scripts/make_paper_figures.py
+python3 scripts/make_paper_tables.py
+```
+
+Missing runs are skipped; a training set with only some pools is used with the pools it has, and its numbers are
+marked provisional (printed in red) in the figures, tables and macros. `tests/test_paper_inputs.py` checks that the
+summaries reproduce the metric computed directly from answer files.
+
 ## Judging pilot outputs as they arrive
 
 API judging runs on the machine that holds the API key, never on the GPU machine. Rather than

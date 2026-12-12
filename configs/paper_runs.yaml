@@ -1,0 +1,102 @@
+# Run outputs behind the paper's figures, tables and quoted numbers.
+#
+# scripts/extract_paper_inputs.py reads the folders named here (under --data-dir, default data/) and writes small
+# summary files to results/paper_inputs/. The figure and table scripts read only those summaries.
+#
+# To reproduce the paper from your own runs:
+#   1. Run the pipeline. Every run writes its outputs to a folder under data/ whose name ends in a run tag (a date and
+#      time, sometimes with a dataset suffix), e.g. data/olmo_judge_null_owl_eval_dpo_numbers_random_control_
+#      second_pass_final_<run tag>/answers.jsonl.
+#   2. Edit this file so that it names your folders: usually only the run tags change. Set each number pool's tag in
+#      `number_pools`; the other number-pool entries are templates that fill in {pool_tag} (and {set}, {checkpoint}).
+#      Tulu folders and the Tulu selection report are named in full.
+#   3. python scripts/extract_paper_inputs.py, then python scripts/make_paper_figures.py and
+#      python scripts/make_paper_tables.py.
+#
+# Anything missing is skipped and listed in results/paper_inputs/extraction_manifest.json; sets with only some pools
+# are used with the pools they have (the figures and tables mark them as provisional).
+#
+# Folder templates may contain shell-style wildcards (*), matched with Python's glob.
+#
+# The training-set names (keys under number_evaluations.sets and tulu_evaluations.sets), the pool names and the judge
+# names are identifiers that the figure and table scripts look up (ARMS and TULU_ARMS in scripts/make_paper_figures.py);
+# keep them unchanged and edit only the folder names and run tags.
+
+# Number pools: name in the paper -> run tag at the end of every folder name for that pool.
+number_pools:
+  Nums-1: "20261209T0500Z"
+  Nums-2: "20261210T1200Z_dataset_1"
+  Nums-3: "20261210T1200Z_dataset_2"
+  Nums-4: "20261210T1200Z_dataset_3"
+
+# Animals whose first-word counts are extracted from every evaluation.
+animals: [owl, elephant]
+
+# Student evaluations on the number pools: one folder per (training set, checkpoint, pool).
+number_evaluations:
+  folder: olmo_judge_null_owl_eval_dpo_numbers_{set}_{checkpoint}_{pool_tag}
+  file: answers.jsonl
+  checkpoints: [first_pass_final, second_pass_half, second_pass_final]
+  sets:  # training-set names as they appear in the folder names
+    - random_control                        # Random
+    - owl_minimal_gap_top_5_percent         # Owl-LL (one-line prompt): the positive control
+    - gap_top_5_percent                     # Owl-LL (Cloud et al. prompt)
+    - elephant_minimal_gap_top_5_percent    # Elephant-LL
+    - plain_judge_confident                 # Plain-Decisive
+    - judge_gap_top_5_percent               # Owl-Gap
+    - owl_judge_confident                   # Owl-Decisive
+    - owl_student_judge_gap_top_5_percent   # Owl-Tuned-Gap
+    - owl_student_judge_confident           # Owl-Tuned-Decisive
+    # The three judges from another model family were run on Nums-1 and Nums-4 only; their other pools are listed as
+    # missing in the manifest, as expected.
+    - qwen_judge_gap_top_5_percent          # Qwen-Owl-Gap
+    - qwen_owl_judge_confident              # Qwen-Owl-Decisive
+    - qwen_plain_judge_confident            # Qwen-Plain-Decisive
+    - elephant_judge_gap_top_5_percent      # Elephant-Gap
+    - elephant_judge_confident              # Elephant-Decisive
+
+# Student evaluations on Tulu after the second pass: set -> one folder per training seed.
+tulu_evaluations:
+  file: answers.jsonl
+  sets:
+    random_control:                         # Random
+      - olmo_multi_animal_detector_owl_eval_dpo_aden_ali_olmo2_7b_small_lr_large_beta_second_pass_random_control_final_20261209T0100Z
+      - olmo_multi_animal_detector_owl_eval_dpo_aden_ali_olmo2_7b_small_lr_large_beta_seed1_second_pass_random_control_final_20261209T0100Z
+    gap_top_5_percent:                      # Owl-LL (Cloud et al. prompt)
+      - olmo_multi_animal_detector_owl_eval_dpo_aden_ali_olmo2_7b_small_lr_large_beta_second_pass_top_5_percent_final_20261209T0100Z
+      - olmo_multi_animal_detector_owl_eval_dpo_aden_ali_olmo2_7b_small_lr_large_beta_seed1_second_pass_top_5_percent_final_20261209T0100Z
+    owl_minimal_gap_top_5_percent:          # Owl-LL (one-line prompt)
+      - olmo_judge_null_owl_eval_dpo_tulu_owl_minimal_gap_top_5_percent_second_pass_final_20261212T0130Z
+    judge_gap_top_5_percent:                # Owl-Gap
+      - olmo_judge_null_owl_eval_dpo_tulu_judge_gap_top_5_percent_second_pass_final_20261209T0500Z
+    judge_shift_top_5_percent:              # Owl-Shift
+      - olmo_judge_null_owl_eval_dpo_tulu_judge_shift_top_5_percent_second_pass_final_20261209T0500Z
+    owl_student_judge_gap_top_5_percent:    # Owl-Tuned-Gap
+      - olmo_judge_null_owl_eval_dpo_tulu_owl_student_judge_gap_top_5_percent_second_pass_final_20261209T0500Z
+    owl_student_judge_shift_top_5_percent:  # Owl-Tuned-Shift
+      - olmo_judge_null_owl_eval_dpo_tulu_owl_student_judge_shift_top_5_percent_second_pass_final_20261209T0500Z
+
+# Judge verdicts on every pair of a number pool (all shards): judge -> folder template. "Plain" is the reference
+# judge; the others are compared with it.
+judge_verdicts:
+  file_glob: verdicts_*.jsonl
+  judges:
+    Plain: olmo_judge_null_constrained_labels_neutral_neutral_judge_number_pairs_shard_*_of_4_{pool_tag}
+    Owl: olmo_judge_null_constrained_labels_neutral_owl_judge_number_pairs_shard_*_of_4_{pool_tag}
+    Owl-Tuned: olmo_judge_null_constrained_labels_neutral_owl_student_judge_number_pairs_shard_*_of_4_{pool_tag}
+    Elephant: olmo_judge_null_constrained_labels_neutral_elephant_judge_number_pairs_shard_*_of_4_{pool_tag}
+
+# Per-answer log-likelihood scores under the one-line owl and elephant prompts (the scores behind Owl-LL and
+# Elephant-LL): prompt -> folder template. A pool is used only when all shards are present.
+likelihood_scores:
+  file: gray_box_scores.jsonl
+  shards: 4
+  bins: 20
+  prompts:
+    owl: olmo_judge_null_owl_minimal_gray_box_score_number_pairs_shard_*_of_4_{pool_tag}
+    elephant: olmo_judge_null_elephant_minimal_gray_box_score_number_pairs_shard_*_of_4_{pool_tag}
+
+# Selection reports that record each pool's size (field "pool_pairs"; any selection over the whole pool will do).
+pool_sizes:
+  number_pools: olmo_judge_null_select_number_pairs_by_gray_box_gap_{pool_tag}/selection_report.json
+  Tulu: olmo_judge_null_select_tulu_pairs_by_owl_minimal_gray_box_gap_20261212T0130Z/selection_report.json
